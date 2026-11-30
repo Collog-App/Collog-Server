@@ -163,7 +163,9 @@ async def call_days(session: AsyncSession, calls: Sequence[CallRecord]) -> list[
     return [days[day] for day in sorted(days)]
 
 
-async def visit_summary(session: AsyncSession, parent_id: str, days: int) -> dict[str, Any]:
+async def visit_summary(
+    session: AsyncSession, parent_id: str, days: int, *, include_notes: bool = True
+) -> dict[str, Any]:
     """진료 전 1페이지 요약. 오늘(서울)까지 days 일 동안 이미 저장된 값만 모은다(LLM 호출 없음).
 
     통화는 리포트와 같은 기준(REPORT_CALL_STATES, 통화 수는 받은 통화 전부)이다. 목록은 모두 최신순.
@@ -210,24 +212,30 @@ async def visit_summary(session: AsyncSession, parent_id: str, days: int) -> dic
                     or_(ChangeSignal.promoted.is_(True), ChangeSignal.acute.is_(True)),
                 )
             ),
-            key=lambda row: (order[row.call_id], -aware_datetime(row.observed_at).timestamp()),
+            # 최근 통화부터, 한 통화 안에서는 나중 신호부터(같은 시각이면 ID 로 가른다).
+            key=lambda row: (-order[row.call_id], aware_datetime(row.observed_at), row.id),
+            reverse=True,
         )
         repeat_count = await session.scalar(
             select(func.count())
             .select_from(RepeatEvent)
             .where(RepeatEvent.call_id.in_(analyzed_ids))
         )
-    note_rows = await session.execute(
-        select(SymptomNote, User)
-        .join(User, User.id == SymptomNote.author_id)
-        .where(
-            SymptomNote.parent_id == parent_id,
-            SymptomNote.observed_on >= from_date,
-            SymptomNote.observed_on <= to_date,
-        )
-        .order_by(SymptomNote.observed_on.desc(), SymptomNote.created_at.desc())
-        .limit(VISIT_NOTES_LIMIT)
-    )
+    note_rows = []
+    if include_notes:
+        note_rows = (
+            await session.execute(
+                select(SymptomNote, User)
+                .join(User, User.id == SymptomNote.author_id)
+                .where(
+                    SymptomNote.parent_id == parent_id,
+                    SymptomNote.observed_on >= from_date,
+                    SymptomNote.observed_on <= to_date,
+                )
+                .order_by(SymptomNote.observed_on.desc(), SymptomNote.created_at.desc())
+                .limit(VISIT_NOTES_LIMIT)
+            )
+        ).all()
     profile = await session.get(ParentProfile, parent_id)
     return {
         "parentId": parent_id,
@@ -257,7 +265,7 @@ async def visit_summary(session: AsyncSession, parent_id: str, days: int) -> dic
                 "text": note.text,
                 "authorName": author.display_name,
             }
-            for note, author in note_rows.all()
+            for note, author in note_rows
         ],
         "repeatCount": repeat_count,
         "safetyNotices": [

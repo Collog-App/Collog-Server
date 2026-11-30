@@ -28,10 +28,15 @@ def day(days_ago: int) -> str:
     return (today() - timedelta(days=days_ago)).isoformat()
 
 
-def noon(days_ago: int) -> datetime:
+def at(days_ago: int, hour: int, minute: int = 0) -> datetime:
+    """서울 기준 days_ago 일 전 hour:minute(UTC 로 바꿔서)."""
     return datetime.combine(
-        today() - timedelta(days=days_ago), time(12), REPORT_TIMEZONE
+        today() - timedelta(days=days_ago), time(hour, minute), REPORT_TIMEZONE
     ).astimezone(UTC)
+
+
+def noon(days_ago: int) -> datetime:
+    return at(days_ago, 12)
 
 
 def summary(client: TestClient, token: str, subject_id: str, query: str = ""):
@@ -59,7 +64,7 @@ def seed_call(
         for fields in signals:
             session.add(ChangeSignal(
                 parent_id=parent_id, call_id=call.id, metric="PAUSE_RATIO",
-                time_slot="MORNING", observed_at=ended_at, **fields,
+                time_slot="MORNING", **({"observed_at": ended_at} | fields),
             ))
         for index in range(repeats):
             session.add(RepeatEvent(
@@ -83,7 +88,12 @@ def test_summary_collects_saved_values_newest_first(client: TestClient) -> None:
     older = seed_call(
         client, *ids, noon(2), talk_seconds=840, repeats=2,
         extraction={"symptom": "요즘 기침이 좀 나네", "sleep": "잘 잤어"},
-        signals=({"promoted": True, "summary_text": "말 사이 쉼이 4주째 길어지고 있어요"},),
+        signals=(
+            {"promoted": True, "summary_text": "말 사이 쉼이 4주째 길어지고 있어요"},
+            # 급성인데 급성 문장이 없으면 요약 문장을 쓴다. 같은 통화 안에서는 나중 신호부터.
+            {"acute": True, "summary_text": "기침 횟수 2주 연속 변화",
+             "observed_at": noon(2) + timedelta(minutes=5)},
+        ),
     )
     newer = seed_call(
         client, *ids, noon(1), talk_seconds=420, repeats=1,
@@ -97,7 +107,7 @@ def test_summary_collects_saved_values_newest_first(client: TestClient) -> None:
         ),
     )
     # 녹음을 끈 짧은 통화: 통화 수에는 들고, 분석 수와 이야기에는 들지 않는다. 응급 안내는 남는다.
-    short_end = datetime.now(UTC) - timedelta(minutes=1)
+    short_end = at(0, 0)  # 오늘 서울 0시: 언제 돌려도 지나간 오늘 시각
     seed_call(
         client, *ids, short_end, talk_seconds=30,
         state=CallState.ANALYSIS_EXCLUDED.value,
@@ -113,6 +123,12 @@ def test_summary_collects_saved_values_newest_first(client: TestClient) -> None:
         json={"observedOn": day(3), "category": "SLEEP", "text": "밤에 두세 번 깬다고 하심"},
     )
     assert written.status_code == 201, written.text
+    # 기간(30일) 바로 밖 메모는 빠진다.
+    outside = client.post(
+        f"/v1/parents/{parent['id']}/symptom-notes", headers=auth(child_token),
+        json={"observedOn": day(30), "category": "MEMORY", "text": "기간 밖"},
+    )
+    assert outside.status_code == 201, outside.text
 
     response = summary(client, child_token, parent["id"])
     assert response.status_code == 200, response.text
@@ -130,6 +146,7 @@ def test_summary_collects_saved_values_newest_first(client: TestClient) -> None:
     }
     assert body["signals"] == [
         {"date": day(1), "text": "말 속도가 평소와 달라요", "acute": True},
+        {"date": day(2), "text": "기침 횟수 2주 연속 변화", "acute": True},
         {"date": day(2), "text": "말 사이 쉼이 4주째 길어지고 있어요", "acute": False},
     ]
     assert body["items"] == {
@@ -146,9 +163,8 @@ def test_summary_collects_saved_values_newest_first(client: TestClient) -> None:
          "authorName": "김철수"},
     ]
     assert body["repeatCount"] == 3
-    short_day = short_end.astimezone(REPORT_TIMEZONE).date().isoformat()
     assert body["safetyNotices"] == [
-        {"date": short_day, "text": "짧은 통화 응급 안내"},
+        {"date": day(0), "text": "짧은 통화 응급 안내"},
         {"date": day(1), "text": "응급 안내 문구"},
     ]
     assert body["disclaimer"] == VISIT_DISCLAIMER
@@ -159,6 +175,7 @@ def test_summary_collects_saved_values_newest_first(client: TestClient) -> None:
     assert wide["callStats"]["callCount"] == 4
     assert wide["callStats"]["analyzedCallCount"] == 3
     assert wide["items"]["medication"] == [{"date": day(40), "text": "혈압약", "callId": old}]
+    assert [note["date"] for note in wide["notes"]] == [day(3), day(30)]
     assert summary(client, child_token, parent["id"], "?days=14").json()["from"] == day(13)
 
 
@@ -189,6 +206,23 @@ def test_items_and_notes_are_capped_newest_first(client: TestClient) -> None:
     assert body["notes"][-1]["text"] == "메모 29"
 
 
+def test_period_starts_at_seoul_midnight(client: TestClient) -> None:
+    # 기간 첫날 서울 0시 30분(UTC 로는 전날)에 끝난 통화는 들고, 그 전날 23시 30분 통화는 빠진다.
+    child_token, child, _, parent = onboard_family(client)
+    first = seed_call(
+        client, parent["id"], child["id"], at(29, 0, 30), talk_seconds=60,
+        extraction={"symptom": "첫날 이야기"},
+    )
+    seed_call(
+        client, parent["id"], child["id"], at(30, 23, 30), talk_seconds=60,
+        extraction={"symptom": "전날 이야기"},
+    )
+    body = summary(client, child_token, parent["id"]).json()
+    assert body["from"] == day(29)
+    assert body["callStats"] == {"callCount": 1, "totalDurationSec": 60, "analyzedCallCount": 1}
+    assert body["items"]["symptom"] == [{"date": day(29), "text": "첫날 이야기", "callId": first}]
+
+
 def test_empty_summary(client: TestClient) -> None:
     token, user = create_user(client, "01044445555", "PARENT", "혼자")
     body = summary(client, token, user["id"]).json()
@@ -214,13 +248,24 @@ def test_access_follows_report_sharing_and_premium(client: TestClient) -> None:
     path = f"/v1/parents/{parent['id']}/visit-summary"
     assert client.get(path).status_code == 401
     assert summary(client, outsider_token, parent["id"]).status_code == 403
+    written = client.post(
+        f"/v1/parents/{parent['id']}/symptom-notes", headers=auth(parent_token),
+        json={"observedOn": day(0), "category": "MEAL", "text": "입맛이 없어요"},
+    )
+    assert written.status_code == 201, written.text
+    assert len(summary(client, child_token, parent["id"]).json()["notes"]) == 1
 
     async def hide_timeline(session):
         session.add(FamilyShare(owner_id=parent["id"], viewer_id=child["id"], timeline=False))
 
     run_db(client, hide_timeline)
-    # 리포트와 같은 공유 범위를 본다(타임라인만 끄면 그대로).
-    assert summary(client, child_token, parent["id"]).status_code == 200
+    # 요약은 리포트 공유 범위를 따르고(타임라인만 끄면 200), 가족이 적은 메모만
+    # 타임라인 범위로 가린다.
+    hidden_notes = summary(client, child_token, parent["id"])
+    assert hidden_notes.status_code == 200
+    assert hidden_notes.json()["notes"] == []
+    # 본인은 언제나 자기 메모를 본다.
+    assert len(summary(client, parent_token, parent["id"]).json()["notes"]) == 1
 
     async def hide_report(session):
         share = await session.get(FamilyShare, (parent["id"], child["id"]))

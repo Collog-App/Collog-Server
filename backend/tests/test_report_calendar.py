@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import uuid
 from collections.abc import AsyncIterator
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 
 import pytest
@@ -9,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from app.database import Database
 from app.models import CallRecord, CallState, ChangeSignal, Report, User
-from app.services.reports import REPORT_TIMEZONE, ReportService, aware_datetime
+from app.services.reports import REPORT_TIMEZONE, ReportService, aware_datetime, period_bounds
 from tests.conftest import auth
 from tests.test_api_flow import onboard_family
 
@@ -41,7 +42,7 @@ async def seed_call(
     """talk_seconds 가 None 이면 받지 않은 통화."""
     async with database.sessions() as session:
         call = CallRecord(
-            parent_id=parent_id, child_id=child_id, room_name=f"room-{ended_at.isoformat()}",
+            parent_id=parent_id, child_id=child_id, room_name=f"room-{uuid.uuid4()}",
             state=state, recording_enabled=recording, ended_at=ended_at,
             accepted_at=ended_at - timedelta(seconds=talk_seconds) if talk_seconds else None,
             duration_sec=duration_sec if duration_sec is not None else talk_seconds,
@@ -190,9 +191,37 @@ async def test_old_snapshot_without_calendar_is_issued_again(database: Database)
     assert [day["date"] for day in again["callDays"]] == ["2026-08-04", "2026-08-09"]
 
 
+@pytest.mark.asyncio
+async def test_current_period_snapshot_is_reused_until_a_new_call_ends(database: Database) -> None:
+    parent_id, child_id = await seed_family(database)
+    week_start, _ = period_bounds("WEEKLY", None)
+    # 이번 주 월요일 서울 0시: 언제 돌려도 이번 주 안의 지나간 시각.
+    monday = datetime.combine(week_start, time.min, REPORT_TIMEZONE).astimezone(UTC)
+    await seed_call(
+        database, parent_id, child_id, monday, talk_seconds=300,
+        state=CallState.ANALYSIS_EXCLUDED.value, recording=False,
+    )
+    first = await report(database, parent_id, "WEEKLY", None)
+    assert first["callStats"] == {"callCount": 1, "totalDurationSec": 300}
+    same = await report(database, parent_id, "WEEKLY", None)
+    assert aware_datetime(same["issuedAt"]) == aware_datetime(first["issuedAt"])
+
+    # 새로 끝난 통화가 아직 분석 중(리포트 통화 상태가 아님)이어도 통화 수가 바뀌었으니 다시 만든다.
+    await seed_call(
+        database, parent_id, child_id, monday, talk_seconds=120,
+        state=CallState.PROCESSING.value,
+    )
+    again = await report(database, parent_id, "WEEKLY", None)
+    assert aware_datetime(again["issuedAt"]) > aware_datetime(first["issuedAt"])
+    assert again["analyzedCallCount"] == 0
+    assert again["callDays"] == [
+        {"date": week_start.isoformat(), "callCount": 2, "durationSec": 420, "signal": False}
+    ]
+
+
 def test_report_api_returns_call_stats_for_both_periods(client: TestClient) -> None:
     child_token, child, _, parent = onboard_family(client)
-    ended = datetime.now(UTC) - timedelta(minutes=1)
+    ended = kst(2026, 8, 12, 0, 30)  # 서울 0~9시(UTC 로는 전날)
 
     async def seed() -> None:
         async with client.app.state.container.database.sessions() as session:
@@ -204,14 +233,14 @@ def test_report_api_returns_call_stats_for_both_periods(client: TestClient) -> N
             await session.commit()
 
     client.portal.call(seed)
-    today = ended.astimezone(REPORT_TIMEZONE).date().isoformat()
     for period in ("WEEKLY", "MONTHLY"):
         response = client.get(
-            f"/v1/parents/{parent['id']}/reports?period={period}", headers=auth(child_token)
+            f"/v1/parents/{parent['id']}/reports?period={period}&date=2026-08-15",
+            headers=auth(child_token),
         )
         assert response.status_code == 200, response.text
         body = response.json()
         assert body["callStats"] == {"callCount": 1, "totalDurationSec": 120}
         assert body["callDays"] == [
-            {"date": today, "callCount": 1, "durationSec": 120, "signal": False}
+            {"date": "2026-08-12", "callCount": 1, "durationSec": 120, "signal": False}
         ]

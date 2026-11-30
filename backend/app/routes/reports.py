@@ -7,7 +7,7 @@ from fastapi import APIRouter, HTTPException, Path, Query, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import Baseline, ChangeSignal, User
+from app.models import Baseline, ChangeSignal, FamilyShare, User
 from app.security import CurrentUser, SessionDep
 from app.services import billing
 from app.services.domain import ensure_subject_access
@@ -114,4 +114,8 @@ async def get_visit_summary(
         raise HTTPException(422, "기간은 14일·30일·90일 중에서 고를 수 있어요")
     await ensure_subject_access(session, user, parent_id, "report")
     await ensure_premium(session, request, user)
-    return await visit_summary(session, parent_id, days)
+    # 가족이 적은 메모(직접 기록)는 타임라인 공유 범위를 따른다. 꺼져 있으면 빈 목록.
+    share = None if user.id == parent_id else await session.get(FamilyShare, (parent_id, user.id))
+    return await visit_summary(
+        session, parent_id, days, include_notes=share is None or share.timeline
+    )
