@@ -231,6 +231,41 @@ def test_billing_migration_keeps_users_and_refuses_downgrade(tmp_path: Path) -> 
     assert "Restore a verified backup" in refused.stderr
 
 
+def test_symptom_notes_migration_keeps_users_and_refuses_downgrade(tmp_path: Path) -> None:
+    database = tmp_path / "notes.db"
+    assert migrate(database, "upgrade", "0024_billing").returncode == 0
+    engine = sa.create_engine(f"sqlite:///{database}")
+    now = datetime.now(UTC)
+    with engine.begin() as connection:
+        connection.execute(
+            sa.text(
+                "INSERT INTO users (id, role, name, marketing_opt_in, created_at)"
+                " VALUES ('u1', 'PARENT', 'Test', 0, :now)"
+            ),
+            dict(now=now),
+        )
+    result = migrate(database, "upgrade", "head")
+    assert result.returncode == 0, result.stderr
+    with engine.begin() as connection:
+        assert connection.scalar(sa.text("SELECT name FROM users WHERE id='u1'")) == "Test"
+        inspector = sa.inspect(connection)
+        assert "symptom_notes" in inspector.get_table_names()
+        [index] = inspector.get_indexes("symptom_notes")
+        assert index["name"] == "ix_symptom_notes_parent_id_observed_on"
+        assert index["column_names"] == ["parent_id", "observed_on"]
+        connection.execute(
+            sa.text(
+                "INSERT INTO symptom_notes VALUES"
+                " ('n1', 'u1', 'u1', '2026-08-20', 'SLEEP', '밤에 깼어요', :now)"
+            ),
+            dict(now=now),
+        )
+    engine.dispose()
+    refused = migrate(database, "downgrade", "0024_billing")
+    assert refused.returncode != 0
+    assert "Restore a verified backup" in refused.stderr
+
+
 def test_destructive_downgrade_is_refused(tmp_path: Path) -> None:
     database = tmp_path / "rollback.db"
     assert migrate(database, "upgrade", "head").returncode == 0

@@ -499,6 +499,23 @@ class TodoUpdate(ApiModel):
     done: bool
 
 
+SymptomNoteCategory = Literal["SYMPTOM", "MEDICATION", "SLEEP", "MEAL", "MEMORY", "OTHER"]
+
+
+class SymptomNoteCreate(ApiModel):
+    observed_on: date
+    category: SymptomNoteCategory
+    text: str = Field(min_length=1, max_length=200)
+
+    @field_validator("text")
+    @classmethod
+    def stripped_text(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("기록할 내용을 적어주세요")
+        return value
+
+
 class AppEventIn(ApiModel):
     """앱 이용 기록 하나. 모르는 이름·코드는 오류가 아니라 서버가 버린다."""
 

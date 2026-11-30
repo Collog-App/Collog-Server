@@ -43,6 +43,7 @@ from app.models import (
     RepeatEvent,
     Report,
     RevenueCatEvent,
+    SymptomNote,
     TodoItem,
     Transcript,
     User,
@@ -379,6 +380,10 @@ async def delete_account(
         await session.execute(delete(ParentProfile).where(ParentProfile.parent_id == user.id))
         await session.execute(delete(FamilyShare).where(
             or_(FamilyShare.owner_id == user.id, FamilyShare.viewer_id == user.id)
+        ))
+        # 직접 기록: 이 사람에 대해 남긴 메모와 이 사람이 남긴 메모를 모두 지운다.
+        await session.execute(delete(SymptomNote).where(
+            or_(SymptomNote.parent_id == user.id, SymptomNote.author_id == user.id)
         ))
         for model in (
             ConsentRecord, QuestionTtsGrant, Device, RefreshSession,
