@@ -6,7 +6,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import (
@@ -92,6 +92,68 @@ async def recent_safety_notices(
     return await safety_notices_for(session, calls)
 
 
+def seoul_date(value: datetime) -> date:
+    return aware_datetime(value).astimezone(REPORT_TIMEZONE).date()
+
+
+def call_length(call: CallRecord) -> int:
+    """통화 길이(초). 통화 응답의 durationSec 과 같은 값, 비어 있으면 받은 뒤~끝."""
+    if call.duration_sec is not None:
+        return call.duration_sec
+    elapsed = aware_datetime(call.ended_at) - aware_datetime(call.accepted_at)
+    return max(0, round(elapsed.total_seconds()))
+
+
+async def connected_calls(
+    session: AsyncSession, parent_id: str, start_dt: datetime, end_dt: datetime
+) -> list[CallRecord]:
+    """받은(연결된) 통화 중 [start_dt, end_dt) 에 끝난 것. 녹음·분석 여부와 상관없이 센다."""
+    return list(
+        await session.scalars(
+            select(CallRecord).where(
+                CallRecord.parent_id == parent_id,
+                CallRecord.accepted_at.is_not(None),
+                CallRecord.ended_at >= start_dt,
+                CallRecord.ended_at < end_dt,
+            )
+        )
+    )
+
+
+def call_stats(calls: Sequence[CallRecord]) -> dict[str, int]:
+    return {
+        "callCount": len(calls),
+        "totalDurationSec": sum(call_length(call) for call in calls),
+    }
+
+
+async def call_days(session: AsyncSession, calls: Sequence[CallRecord]) -> list[dict[str, Any]]:
+    """통화가 끝난 서울 날짜별 통화 수·길이와 그날 통화에 promoted·acute 신호가 있었는지.
+
+    통화가 없는 날은 넣지 않고, 날짜 오름차순.
+    """
+    signal_call_ids: set[str] = set()
+    if calls:
+        signal_call_ids = set(
+            await session.scalars(
+                select(ChangeSignal.call_id).where(
+                    ChangeSignal.call_id.in_([call.id for call in calls]),
+                    or_(ChangeSignal.promoted.is_(True), ChangeSignal.acute.is_(True)),
+                )
+            )
+        )
+    days: dict[str, dict[str, Any]] = {}
+    for call in calls:
+        day = seoul_date(call.ended_at).isoformat()
+        entry = days.setdefault(
+            day, {"date": day, "callCount": 0, "durationSec": 0, "signal": False}
+        )
+        entry["callCount"] += 1
+        entry["durationSec"] += call_length(call)
+        entry["signal"] = entry["signal"] or call.id in signal_call_ids
+    return [days[day] for day in sorted(days)]
+
+
 class ReportService:
     async def get_or_issue(
         self, session: AsyncSession, parent_id: str, period: str, target: date | None
@@ -132,12 +194,19 @@ class ReportService:
         )
         analyzed_ids = [call.id for call in calls if call.state == "ANALYZED"]
         safety_notices = await safety_notices_for(session, calls)
+        # 통화 수·달력은 분석 여부와 상관없이 받은 통화를 모두 센다(녹음을 끈 통화도 통화한 날).
+        connected = await connected_calls(session, parent_id, start_dt, end_dt)
+        stats = call_stats(connected)
+        days = await call_days(session, connected)
         # 분석은 통화가 끝나고 몇 분 뒤에 끝난다. 그 사이에 만든 스냅샷은 종료 시각만 보면
         # 최신으로 보이므로, 분석된 통화 수나 응급 안내가 달라졌으면(지난 기간도) 다시 만든다.
+        # 통화 수·달력이 없거나(그 칸이 생기기 전 스냅샷) 달라졌을 때도 다시 만든다.
         if (
             existing
             and existing.snapshot.get("analyzedCallCount") == len(analyzed_ids)
             and existing.snapshot.get("safetyNotices", []) == safety_notices
+            and existing.snapshot.get("callStats") == stats
+            and existing.snapshot.get("callDays") == days
             and (
                 to_date < date.today()
                 or latest_call_at is None
@@ -239,6 +308,8 @@ class ReportService:
             ],
             "analyzedCallCount": len(analyzed_ids),
             "safetyNotices": safety_notices,
+            "callStats": stats,
+            "callDays": days,
         }
         session.add(
             Report(
