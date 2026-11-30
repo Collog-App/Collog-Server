@@ -11,10 +11,13 @@ from app.models import Baseline, ChangeSignal, User
 from app.security import CurrentUser, SessionDep
 from app.services import billing
 from app.services.domain import ensure_subject_access
-from app.services.reports import recent_safety_notices
+from app.services.reports import recent_safety_notices, visit_summary
 from app.services.signals import baseline_to_dict, signal_to_dict
 
 router = APIRouter()
+
+# 진료 전 요약 기간(앱의 2주·1달·3달)
+VISIT_SUMMARY_DAYS = (14, 30, 90)
 
 
 async def ensure_premium(session: AsyncSession, request: Request, user: User) -> None:
@@ -95,3 +98,20 @@ async def get_report(
     await ensure_subject_access(session, user, parent_id, "report")
     await ensure_premium(session, request, user)
     return await request.app.state.container.reports.get_or_issue(session, parent_id, period, date_)
+
+
+@router.get("/parents/{parentId}/visit-summary", tags=["Report"])
+async def get_visit_summary(
+    parent_id: Annotated[str, Path(alias="parentId")],
+    request: Request,
+    user: CurrentUser,
+    session: SessionDep,
+    days: int = 30,
+) -> dict:
+    """진료 전 1페이지 요약(「진료실에 가져갈 한 장」). 리포트와 같은 권한·프리미엄 검사."""
+    # Literal[14, 30, 90] 은 쿼리 문자열 "30" 을 받지 못해 직접 본다.
+    if days not in VISIT_SUMMARY_DAYS:
+        raise HTTPException(422, "기간은 14일·30일·90일 중에서 고를 수 있어요")
+    await ensure_subject_access(session, user, parent_id, "report")
+    await ensure_premium(session, request, user)
+    return await visit_summary(session, parent_id, days)

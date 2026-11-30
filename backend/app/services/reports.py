@@ -6,7 +6,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import (
@@ -15,13 +15,22 @@ from app.models import (
     CallRecord,
     ChangeSignal,
     HealthExtraction,
+    ParentProfile,
     RepeatEvent,
     Report,
+    SymptomNote,
+    User,
 )
 from app.services.signals import signal_to_dict
 
 DISCLAIMER = "이 리포트는 의료 진단이 아니며 건강 변화 참고용입니다."
 ADVISORY = "변화가 지속되거나 불편함이 있으면 의료진과 상담해보세요."
+VISIT_DISCLAIMER = (
+    "이 요약은 의료 진단이 아니며, 가족 통화에서 나온 말을 날짜별로 모은 참고 자료예요."
+)
+# 진료 전 요약에 넣는 통화 이야기(범주마다)·직접 기록 수
+VISIT_ITEMS_PER_CATEGORY = 20
+VISIT_NOTES_LIMIT = 30
 
 
 # 「이번 주」는 사용자가 사는 날짜 기준이다. 통화 시간대(MORNING/AFTERNOON_EVENING)도
@@ -152,6 +161,111 @@ async def call_days(session: AsyncSession, calls: Sequence[CallRecord]) -> list[
         entry["durationSec"] += call_length(call)
         entry["signal"] = entry["signal"] or call.id in signal_call_ids
     return [days[day] for day in sorted(days)]
+
+
+async def visit_summary(session: AsyncSession, parent_id: str, days: int) -> dict[str, Any]:
+    """진료 전 1페이지 요약. 오늘(서울)까지 days 일 동안 이미 저장된 값만 모은다(LLM 호출 없음).
+
+    통화는 리포트와 같은 기준(REPORT_CALL_STATES, 통화 수는 받은 통화 전부)이다. 목록은 모두 최신순.
+    """
+    to_date = datetime.now(REPORT_TIMEZONE).date()
+    from_date = to_date - timedelta(days=days - 1)
+    start_dt = datetime.combine(
+        from_date, datetime.min.time(), tzinfo=REPORT_TIMEZONE
+    ).astimezone(UTC)
+    end_dt = datetime.combine(
+        to_date + timedelta(days=1), datetime.min.time(), tzinfo=REPORT_TIMEZONE
+    ).astimezone(UTC)
+    connected = await connected_calls(session, parent_id, start_dt, end_dt)
+    calls = sorted(
+        await session.scalars(
+            select(CallRecord).where(
+                CallRecord.parent_id == parent_id,
+                CallRecord.ended_at >= start_dt,
+                CallRecord.ended_at < end_dt,
+                CallRecord.state.in_(REPORT_CALL_STATES),
+            )
+        ),
+        # 같은 시각이어도 순서가 매번 같게 ID 로 가른다.
+        key=lambda call: (aware_datetime(call.ended_at), call.id),
+        reverse=True,
+    )
+    order = {call.id: index for index, call in enumerate(calls)}
+    day_of = {call.id: seoul_date(call.ended_at).isoformat() for call in calls}
+    analyzed_ids = [call.id for call in calls if call.state == "ANALYZED"]
+    extractions = []
+    signals = []
+    repeat_count = 0
+    if analyzed_ids:
+        extractions = sorted(
+            await session.scalars(
+                select(HealthExtraction).where(HealthExtraction.call_id.in_(analyzed_ids))
+            ),
+            key=lambda row: order[row.call_id],
+        )
+        signals = sorted(
+            await session.scalars(
+                select(ChangeSignal).where(
+                    ChangeSignal.call_id.in_(analyzed_ids),
+                    or_(ChangeSignal.promoted.is_(True), ChangeSignal.acute.is_(True)),
+                )
+            ),
+            key=lambda row: (order[row.call_id], -aware_datetime(row.observed_at).timestamp()),
+        )
+        repeat_count = await session.scalar(
+            select(func.count())
+            .select_from(RepeatEvent)
+            .where(RepeatEvent.call_id.in_(analyzed_ids))
+        )
+    note_rows = await session.execute(
+        select(SymptomNote, User)
+        .join(User, User.id == SymptomNote.author_id)
+        .where(
+            SymptomNote.parent_id == parent_id,
+            SymptomNote.observed_on >= from_date,
+            SymptomNote.observed_on <= to_date,
+        )
+        .order_by(SymptomNote.observed_on.desc(), SymptomNote.created_at.desc())
+        .limit(VISIT_NOTES_LIMIT)
+    )
+    profile = await session.get(ParentProfile, parent_id)
+    return {
+        "parentId": parent_id,
+        "from": from_date.isoformat(),
+        "to": to_date.isoformat(),
+        "days": days,
+        "generatedAt": datetime.now(UTC).isoformat(),
+        "conditions": profile.conditions if profile else [],
+        "callStats": {**call_stats(connected), "analyzedCallCount": len(analyzed_ids)},
+        "signals": [
+            {"date": day_of[row.call_id], "text": text, "acute": row.acute}
+            for row in signals
+            if (text := (row.acute and row.acute_text) or row.summary_text)
+        ],
+        "items": {
+            field: [
+                {"date": day_of[row.call_id], "text": value, "callId": row.call_id}
+                for row in extractions
+                if (value := getattr(row, field))
+            ][:VISIT_ITEMS_PER_CATEGORY]
+            for field in ("symptom", "medication", "sleep", "activity")
+        },
+        "notes": [
+            {
+                "date": note.observed_on.isoformat(),
+                "category": note.category,
+                "text": note.text,
+                "authorName": author.display_name,
+            }
+            for note, author in note_rows.all()
+        ],
+        "repeatCount": repeat_count,
+        "safetyNotices": [
+            {"date": day_of[notice["callId"]], "text": notice["text"]}
+            for notice in await safety_notices_for(session, calls)
+        ],
+        "disclaimer": VISIT_DISCLAIMER,
+    }
 
 
 class ReportService:
