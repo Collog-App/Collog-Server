@@ -646,3 +646,25 @@ class RevenueCatEvent(Base):
     app_user_id: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
     environment: Mapped[str | None] = mapped_column(String(16), nullable=True)
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class SymptomNote(Base):
+    """가족이 직접 남긴 건강 메모(「직접 기록」). parent_id = 대상 사용자, author_id = 쓴 사람.
+
+    observed_on 은 일이 있었던 서울 날짜. 리포트 스냅샷에는 넣지 않고 타임라인·진료 전 요약에서만
+    읽는다.
+    """
+
+    __tablename__ = "symptom_notes"
+    __table_args__ = (
+        Index("ix_symptom_notes_parent_id_observed_on", "parent_id", "observed_on"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    parent_id: Mapped[str] = mapped_column(ForeignKey("users.id"))
+    # 계정 삭제 때 그 사람이 쓴 메모를 찾는다.
+    author_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    observed_on: Mapped[date] = mapped_column(Date)
+    category: Mapped[str] = mapped_column(String(16))
+    text: Mapped[str] = mapped_column(String(200))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

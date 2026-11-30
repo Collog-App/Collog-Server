@@ -6,7 +6,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import (
@@ -15,13 +15,22 @@ from app.models import (
     CallRecord,
     ChangeSignal,
     HealthExtraction,
+    ParentProfile,
     RepeatEvent,
     Report,
+    SymptomNote,
+    User,
 )
 from app.services.signals import signal_to_dict
 
 DISCLAIMER = "이 리포트는 의료 진단이 아니며 건강 변화 참고용입니다."
 ADVISORY = "변화가 지속되거나 불편함이 있으면 의료진과 상담해보세요."
+VISIT_DISCLAIMER = (
+    "이 요약은 의료 진단이 아니며, 가족 통화에서 나온 말을 날짜별로 모은 참고 자료예요."
+)
+# 진료 전 요약에 넣는 통화 이야기(범주마다)·직접 기록 수
+VISIT_ITEMS_PER_CATEGORY = 20
+VISIT_NOTES_LIMIT = 30
 
 
 # 「이번 주」는 사용자가 사는 날짜 기준이다. 통화 시간대(MORNING/AFTERNOON_EVENING)도
@@ -92,6 +101,181 @@ async def recent_safety_notices(
     return await safety_notices_for(session, calls)
 
 
+def seoul_date(value: datetime) -> date:
+    return aware_datetime(value).astimezone(REPORT_TIMEZONE).date()
+
+
+def call_length(call: CallRecord) -> int:
+    """통화 길이(초). 통화 응답의 durationSec 과 같은 값, 비어 있으면 받은 뒤~끝."""
+    if call.duration_sec is not None:
+        return call.duration_sec
+    elapsed = aware_datetime(call.ended_at) - aware_datetime(call.accepted_at)
+    return max(0, round(elapsed.total_seconds()))
+
+
+async def connected_calls(
+    session: AsyncSession, parent_id: str, start_dt: datetime, end_dt: datetime
+) -> list[CallRecord]:
+    """받은(연결된) 통화 중 [start_dt, end_dt) 에 끝난 것. 녹음·분석 여부와 상관없이 센다."""
+    return list(
+        await session.scalars(
+            select(CallRecord).where(
+                CallRecord.parent_id == parent_id,
+                CallRecord.accepted_at.is_not(None),
+                CallRecord.ended_at >= start_dt,
+                CallRecord.ended_at < end_dt,
+            )
+        )
+    )
+
+
+def call_stats(calls: Sequence[CallRecord]) -> dict[str, int]:
+    return {
+        "callCount": len(calls),
+        "totalDurationSec": sum(call_length(call) for call in calls),
+    }
+
+
+async def call_days(session: AsyncSession, calls: Sequence[CallRecord]) -> list[dict[str, Any]]:
+    """통화가 끝난 서울 날짜별 통화 수·길이와 그날 통화에 promoted·acute 신호가 있었는지.
+
+    통화가 없는 날은 넣지 않고, 날짜 오름차순.
+    """
+    signal_call_ids: set[str] = set()
+    if calls:
+        signal_call_ids = set(
+            await session.scalars(
+                select(ChangeSignal.call_id).where(
+                    ChangeSignal.call_id.in_([call.id for call in calls]),
+                    or_(ChangeSignal.promoted.is_(True), ChangeSignal.acute.is_(True)),
+                )
+            )
+        )
+    days: dict[str, dict[str, Any]] = {}
+    for call in calls:
+        day = seoul_date(call.ended_at).isoformat()
+        entry = days.setdefault(
+            day, {"date": day, "callCount": 0, "durationSec": 0, "signal": False}
+        )
+        entry["callCount"] += 1
+        entry["durationSec"] += call_length(call)
+        entry["signal"] = entry["signal"] or call.id in signal_call_ids
+    return [days[day] for day in sorted(days)]
+
+
+async def visit_summary(
+    session: AsyncSession, parent_id: str, days: int, *, include_notes: bool = True
+) -> dict[str, Any]:
+    """진료 전 1페이지 요약. 오늘(서울)까지 days 일 동안 이미 저장된 값만 모은다(LLM 호출 없음).
+
+    통화는 리포트와 같은 기준(REPORT_CALL_STATES, 통화 수는 받은 통화 전부)이다. 목록은 모두 최신순.
+    """
+    to_date = datetime.now(REPORT_TIMEZONE).date()
+    from_date = to_date - timedelta(days=days - 1)
+    start_dt = datetime.combine(
+        from_date, datetime.min.time(), tzinfo=REPORT_TIMEZONE
+    ).astimezone(UTC)
+    end_dt = datetime.combine(
+        to_date + timedelta(days=1), datetime.min.time(), tzinfo=REPORT_TIMEZONE
+    ).astimezone(UTC)
+    connected = await connected_calls(session, parent_id, start_dt, end_dt)
+    calls = sorted(
+        await session.scalars(
+            select(CallRecord).where(
+                CallRecord.parent_id == parent_id,
+                CallRecord.ended_at >= start_dt,
+                CallRecord.ended_at < end_dt,
+                CallRecord.state.in_(REPORT_CALL_STATES),
+            )
+        ),
+        # 같은 시각이어도 순서가 매번 같게 ID 로 가른다.
+        key=lambda call: (aware_datetime(call.ended_at), call.id),
+        reverse=True,
+    )
+    order = {call.id: index for index, call in enumerate(calls)}
+    day_of = {call.id: seoul_date(call.ended_at).isoformat() for call in calls}
+    analyzed_ids = [call.id for call in calls if call.state == "ANALYZED"]
+    extractions = []
+    signals = []
+    repeat_count = 0
+    if analyzed_ids:
+        extractions = sorted(
+            await session.scalars(
+                select(HealthExtraction).where(HealthExtraction.call_id.in_(analyzed_ids))
+            ),
+            key=lambda row: order[row.call_id],
+        )
+        signals = sorted(
+            await session.scalars(
+                select(ChangeSignal).where(
+                    ChangeSignal.call_id.in_(analyzed_ids),
+                    or_(ChangeSignal.promoted.is_(True), ChangeSignal.acute.is_(True)),
+                )
+            ),
+            # 최근 통화부터, 한 통화 안에서는 나중 신호부터(같은 시각이면 ID 로 가른다).
+            key=lambda row: (-order[row.call_id], aware_datetime(row.observed_at), row.id),
+            reverse=True,
+        )
+        repeat_count = await session.scalar(
+            select(func.count())
+            .select_from(RepeatEvent)
+            .where(RepeatEvent.call_id.in_(analyzed_ids))
+        )
+    note_rows = []
+    if include_notes:
+        note_rows = (
+            await session.execute(
+                select(SymptomNote, User)
+                .join(User, User.id == SymptomNote.author_id)
+                .where(
+                    SymptomNote.parent_id == parent_id,
+                    SymptomNote.observed_on >= from_date,
+                    SymptomNote.observed_on <= to_date,
+                )
+                .order_by(SymptomNote.observed_on.desc(), SymptomNote.created_at.desc())
+                .limit(VISIT_NOTES_LIMIT)
+            )
+        ).all()
+    profile = await session.get(ParentProfile, parent_id)
+    return {
+        "parentId": parent_id,
+        "from": from_date.isoformat(),
+        "to": to_date.isoformat(),
+        "days": days,
+        "generatedAt": datetime.now(UTC).isoformat(),
+        "conditions": profile.conditions if profile else [],
+        "callStats": {**call_stats(connected), "analyzedCallCount": len(analyzed_ids)},
+        "signals": [
+            {"date": day_of[row.call_id], "text": text, "acute": row.acute}
+            for row in signals
+            if (text := (row.acute and row.acute_text) or row.summary_text)
+        ],
+        "items": {
+            field: [
+                {"date": day_of[row.call_id], "text": value, "callId": row.call_id}
+                for row in extractions
+                if (value := getattr(row, field))
+            ][:VISIT_ITEMS_PER_CATEGORY]
+            for field in ("symptom", "medication", "sleep", "activity")
+        },
+        "notes": [
+            {
+                "date": note.observed_on.isoformat(),
+                "category": note.category,
+                "text": note.text,
+                "authorName": author.display_name,
+            }
+            for note, author in note_rows
+        ],
+        "repeatCount": repeat_count,
+        "safetyNotices": [
+            {"date": day_of[notice["callId"]], "text": notice["text"]}
+            for notice in await safety_notices_for(session, calls)
+        ],
+        "disclaimer": VISIT_DISCLAIMER,
+    }
+
+
 class ReportService:
     async def get_or_issue(
         self, session: AsyncSession, parent_id: str, period: str, target: date | None
@@ -132,12 +316,19 @@ class ReportService:
         )
         analyzed_ids = [call.id for call in calls if call.state == "ANALYZED"]
         safety_notices = await safety_notices_for(session, calls)
+        # 통화 수·달력은 분석 여부와 상관없이 받은 통화를 모두 센다(녹음을 끈 통화도 통화한 날).
+        connected = await connected_calls(session, parent_id, start_dt, end_dt)
+        stats = call_stats(connected)
+        days = await call_days(session, connected)
         # 분석은 통화가 끝나고 몇 분 뒤에 끝난다. 그 사이에 만든 스냅샷은 종료 시각만 보면
         # 최신으로 보이므로, 분석된 통화 수나 응급 안내가 달라졌으면(지난 기간도) 다시 만든다.
+        # 통화 수·달력이 없거나(그 칸이 생기기 전 스냅샷) 달라졌을 때도 다시 만든다.
         if (
             existing
             and existing.snapshot.get("analyzedCallCount") == len(analyzed_ids)
             and existing.snapshot.get("safetyNotices", []) == safety_notices
+            and existing.snapshot.get("callStats") == stats
+            and existing.snapshot.get("callDays") == days
             and (
                 to_date < date.today()
                 or latest_call_at is None
@@ -239,6 +430,8 @@ class ReportService:
             ],
             "analyzedCallCount": len(analyzed_ids),
             "safetyNotices": safety_notices,
+            "callStats": stats,
+            "callDays": days,
         }
         session.add(
             Report(
