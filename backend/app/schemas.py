@@ -507,12 +507,14 @@ class SymptomNoteCreate(ApiModel):
     category: SymptomNoteCategory
     text: str = Field(min_length=1, max_length=200)
 
-    @field_validator("text")
+    # 길이(1~200자)는 앞뒤 공백을 지운 뒤 잰다.
+    @field_validator("text", mode="before")
     @classmethod
-    def stripped_text(cls, value: str) -> str:
-        value = value.strip()
-        if not value:
-            raise ValueError("기록할 내용을 적어주세요")
+    def stripped_text(cls, value: object) -> object:
+        if isinstance(value, str):
+            value = value.strip()
+            if not value:
+                raise ValueError("기록할 내용을 적어주세요")
         return value
 
 

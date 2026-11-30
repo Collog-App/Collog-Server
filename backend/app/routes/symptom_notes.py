@@ -17,6 +17,8 @@ router = APIRouter()
 
 # 대상 한 사람에게 하루(서울 날짜, 남긴 날 기준)에 남길 수 있는 메모 수
 MAX_NOTES_PER_DAY = 50
+# 목록에 한 번에 주는 메모 수(최신순)
+LIST_LIMIT = 200
 
 
 def note_view(note: SymptomNote, author: User, viewer_id: str) -> dict:
@@ -60,6 +62,7 @@ async def list_symptom_notes(
         statement = statement.where(SymptomNote.observed_on <= to)
     rows = await session.execute(
         statement.order_by(SymptomNote.observed_on.desc(), SymptomNote.created_at.desc())
+        .limit(LIST_LIMIT)
     )
     return {"notes": [note_view(note, author, user.id) for note, author in rows.all()]}
 

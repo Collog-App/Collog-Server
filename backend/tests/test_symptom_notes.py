@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from app.models import FamilyShare, SymptomNote
-from app.routes.symptom_notes import one_year_before
+from app.routes.symptom_notes import LIST_LIMIT, one_year_before
 from app.services.reports import REPORT_TIMEZONE
 from tests.conftest import auth, create_user
 from tests.test_api_flow import onboard_family
@@ -159,6 +159,12 @@ def test_invalid_input_is_422(client: TestClient) -> None:
     assert stored(client) == []
     for fields in ({"observedOn": year_ago.isoformat()}, {"text": "가" * 200}):
         assert post_note(client, child_token, parent["id"], **fields).status_code == 201
+    # 길이는 앞뒤 공백을 지운 뒤 잰다.
+    padded = post_note(client, child_token, parent["id"], text="  " + "가" * 200 + "\n ")
+    assert padded.status_code == 201, padded.text
+    assert padded.json()["text"] == "가" * 200
+    too_long = post_note(client, child_token, parent["id"], text=" " + "가" * 201 + " ")
+    assert too_long.status_code == 422
     for category in ("MEDICATION", "SLEEP", "MEAL", "MEMORY", "OTHER"):
         assert post_note(client, child_token, parent["id"], category=category).status_code == 201
 
@@ -170,18 +176,21 @@ def test_one_year_before_handles_leap_day() -> None:
 
 def test_fifty_notes_a_day_per_subject(client: TestClient) -> None:
     child_token, child, parent_token, parent = onboard_family(client)
-    now = datetime.now(UTC)
+    # 하루는 서울 날짜다. 서울 0~9시는 UTC 로 전날이어도 오늘로 센다.
+    start_of_today = datetime.combine(today(), time.min, REPORT_TIMEZONE).astimezone(UTC)
 
     async def fill(session):
-        # 어제 남긴 메모는 오늘 상한에 들지 않는다.
+        # 서울 어제 밤(오늘 0시 1분 전)에 남긴 메모는 오늘 상한에 들지 않는다.
         session.add(SymptomNote(
             parent_id=parent["id"], author_id=child["id"], observed_on=today(),
-            category="OTHER", text="어제", created_at=now - timedelta(days=1, hours=1),
+            category="OTHER", text="어제",
+            created_at=start_of_today - timedelta(minutes=1),
         ))
         for index in range(49):
             session.add(SymptomNote(
                 parent_id=parent["id"], author_id=child["id"], observed_on=today(),
-                category="OTHER", text=f"메모 {index}", created_at=now,
+                category="OTHER", text=f"메모 {index}",
+                created_at=start_of_today + timedelta(seconds=index),
             ))
 
     run_db(client, fill)
@@ -224,3 +233,21 @@ def test_account_deletion_removes_notes_about_and_by_the_person(client: TestClie
     assert [item["text"] for item in notes(client, parent_token, parent["id"])] == [
         "부모가 자기에 대해"
     ]
+
+
+def test_list_returns_the_newest_two_hundred(client: TestClient) -> None:
+    child_token, child, _, parent = onboard_family(client)
+    created = datetime.combine(today(), time.min, REPORT_TIMEZONE).astimezone(UTC)
+
+    async def fill(session):
+        for index in range(LIST_LIMIT + 5):
+            session.add(SymptomNote(
+                parent_id=parent["id"], author_id=child["id"],
+                observed_on=today() - timedelta(days=index), category="OTHER",
+                text=f"메모 {index}", created_at=created,
+            ))
+
+    run_db(client, fill)
+    listed = notes(client, child_token, parent["id"])
+    assert len(listed) == LIST_LIMIT == 200
+    assert (listed[0]["text"], listed[-1]["text"]) == ("메모 0", "메모 199")

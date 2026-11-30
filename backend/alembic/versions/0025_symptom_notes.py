@@ -26,6 +26,7 @@ def upgrade() -> None:
     op.create_index(
         "ix_symptom_notes_parent_id_observed_on", "symptom_notes", ["parent_id", "observed_on"]
     )
+    op.create_index("ix_symptom_notes_author_id", "symptom_notes", ["author_id"])
 
 
 def downgrade() -> None:

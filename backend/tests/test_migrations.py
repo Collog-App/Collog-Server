@@ -250,9 +250,14 @@ def test_symptom_notes_migration_keeps_users_and_refuses_downgrade(tmp_path: Pat
         assert connection.scalar(sa.text("SELECT name FROM users WHERE id='u1'")) == "Test"
         inspector = sa.inspect(connection)
         assert "symptom_notes" in inspector.get_table_names()
-        [index] = inspector.get_indexes("symptom_notes")
-        assert index["name"] == "ix_symptom_notes_parent_id_observed_on"
-        assert index["column_names"] == ["parent_id", "observed_on"]
+        indexes = {
+            index["name"]: index["column_names"]
+            for index in inspector.get_indexes("symptom_notes")
+        }
+        assert indexes == {
+            "ix_symptom_notes_parent_id_observed_on": ["parent_id", "observed_on"],
+            "ix_symptom_notes_author_id": ["author_id"],
+        }
         connection.execute(
             sa.text(
                 "INSERT INTO symptom_notes VALUES"

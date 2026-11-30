@@ -662,7 +662,8 @@ class SymptomNote(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     parent_id: Mapped[str] = mapped_column(ForeignKey("users.id"))
-    author_id: Mapped[str] = mapped_column(ForeignKey("users.id"))
+    # 계정 삭제 때 그 사람이 쓴 메모를 찾는다.
+    author_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
     observed_on: Mapped[date] = mapped_column(Date)
     category: Mapped[str] = mapped_column(String(16))
     text: Mapped[str] = mapped_column(String(200))
