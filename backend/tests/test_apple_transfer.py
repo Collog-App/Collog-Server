@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import argparse
+import asyncio
 from urllib.parse import parse_qs
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import delete, select, update
 
 from app.config import Settings
 from app.models import User
 from scripts.apple_transfer import TransferError, exchange, prepare, status
+from scripts.apple_transfer import run as run_command
 
 TEAM_A = "AAAAAAAAAA"
 TEAM_B = "BBBBBBBBBB"
@@ -172,10 +175,10 @@ def test_exchange_moves_users_who_have_not_logged_in_since_the_transfer(
     team_b = team_a.model_copy(update={"apple_team_id": TEAM_B})
     before = stored(client)
 
-    assert run(client, exchange, respond, team_b, dry_run=True) == 1
+    assert run(client, exchange, respond, team_b, team=TEAM_B, dry_run=True) == 1
     assert stored(client) == before
 
-    assert run(client, exchange, respond, team_b, dry_run=False) == 1
+    assert run(client, exchange, respond, team_b, team=TEAM_B, dry_run=False) == 1
     after = stored(client)
     assert after[moved] == ("new-1", "t-1")
     assert after[logged_in] == ("new-2", "t-2")
@@ -186,7 +189,7 @@ def test_exchange_moves_users_who_have_not_logged_in_since_the_transfer(
     assert {form["transfer_sub"] for form in requests} == {"t-1", "t-2", "t-3", "t-6"}
     assert all("sub" not in form and "target" not in form for form in requests)
 
-    assert run(client, exchange, respond, team_b, dry_run=False) == 1
+    assert run(client, exchange, respond, team_b, team=TEAM_B, dry_run=False) == 1
     output = capsys.readouterr().out
     assert "바꿈 1 · 이미 바뀜 1" in output
     assert "바꿈 0 · 이미 바뀜 2" in output
@@ -203,3 +206,96 @@ def test_status_prints_counts_only(client: TestClient, capsys) -> None:
     assert f"지금 설정 APPLE_TEAM_ID: {TEAM_A}" in output
     assert "Apple 사용자 2명 · transfer_sub 있음 1명 · 없음 1명" in output
     assert "sub-" not in output and "transfer-" not in output
+
+
+def form_of(request: httpx.Request) -> dict[str, str]:
+    return {key: values[0] for key, values in parse_qs(request.content.decode()).items()}
+
+
+def test_prepare_replaces_a_different_value_and_skips_users_removed_meanwhile(
+    client: TestClient, team_a: Settings, capsys
+) -> None:
+    replaced, removed = seed(client, ("sub-1", "transfer-old"), ("sub-2", None))
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        form = form_of(request)
+        if request.url.path == "/auth/token":
+            return httpx.Response(200, json={"access_token": "access"})
+        if form["sub"] == "sub-2":
+            # Apple 에 묻는 사이 계정이 지워졌다.
+            async with client.app.state.container.database.sessions() as session:
+                await session.execute(delete(User).where(User.id == removed))
+                await session.commit()
+        return httpx.Response(200, json={"transfer_sub": f"transfer-new-{form['sub']}"})
+
+    assert run(client, prepare, respond, team_a, target_team=TEAM_B, dry_run=False) == 0
+    assert stored(client) == {replaced: ("sub-1", "transfer-new-sub-1")}
+    output = capsys.readouterr().out
+    assert "새로 저장 0 · 같은 값 0 · 다른 값으로 바꿈 1 · 그 사이 바뀌거나 지워짐 1" in output
+    assert "sub-" not in output and "transfer-" not in output
+
+
+def test_exchange_counts_a_login_during_the_run_as_already_moved(
+    client: TestClient, team_a: Settings, capsys
+) -> None:
+    (user_id,) = seed(client, ("old-1", "t-1"))
+    team_b = team_a.model_copy(update={"apple_team_id": TEAM_B})
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/auth/token":
+            return httpx.Response(200, json={"access_token": "access"})
+        # Apple 에 묻는 사이 그 사람이 로그인해 transfer_sub 로 옮겨졌다.
+        async with client.app.state.container.database.sessions() as session:
+            await session.execute(
+                update(User).where(User.id == user_id).values(apple_subject="new-1")
+            )
+            await session.commit()
+        return httpx.Response(200, json={"sub": "new-1"})
+
+    assert run(client, exchange, respond, team_b, team=TEAM_B, dry_run=False) == 0
+    assert stored(client) == {user_id: ("new-1", "t-1")}
+    assert "바꿈 0 · 이미 바뀜 1" in capsys.readouterr().out
+
+
+def test_expired_access_token_is_fetched_again_once(client: TestClient, team_a: Settings) -> None:
+    (user_id,) = seed(client, ("sub-1", None))
+    issued: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/auth/token":
+            issued.append(f"access-{len(issued) + 1}")
+            return httpx.Response(200, json={"access_token": issued[-1]})
+        if request.headers["authorization"] != "Bearer access-2":
+            return httpx.Response(401, json={"error": "invalid_token"})
+        return httpx.Response(200, json={"transfer_sub": "transfer-1"})
+
+    assert run(client, prepare, respond, team_a, target_team=TEAM_B, dry_run=False) == 0
+    assert issued == ["access-1", "access-2"]
+    assert stored(client) == {user_id: ("sub-1", "transfer-1")}
+
+
+@pytest.mark.parametrize(("team", "message"), [
+    ("team-b", "--team 은 Apple Team ID"),
+    (TEAM_B, "APPLE_TEAM_ID 가 --team 과 다릅니다"),
+])
+def test_exchange_refuses_unless_the_receiving_team_key_is_configured(
+    client: TestClient, team_a: Settings, team: str, message: str
+) -> None:
+    seed(client, ("old-1", "t-1"))
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        pytest.fail("Apple must not be called with the wrong team key")
+
+    with pytest.raises(TransferError) as error:
+        run(client, exchange, respond, team_a, team=team, dry_run=False)
+    assert message in str(error.value)
+
+
+def test_database_errors_print_only_the_exception_type(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    missing = tmp_path / "missing" / "collog.db"
+    settings = Settings(_env_file=None, database_url=f"sqlite+aiosqlite:///{missing}")
+    monkeypatch.setattr("scripts.apple_transfer.Settings", lambda: settings)
+    assert asyncio.run(run_command(argparse.Namespace(command="status"))) == 2
+    assert capsys.readouterr().out.strip() == "오류: DB 작업이 실패했습니다(OperationalError)"
