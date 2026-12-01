@@ -167,3 +167,20 @@ async def test_malformed_key_response_is_service_error(signing_key, claims, docu
         verifier = AppleIdentityVerifier(Settings(_env_file=None), client=client)
         with pytest.raises(AppleServiceError):
             await verifier.verify(encode(signing_key, claims))
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(None, None), ("transfer-123", "transfer-123"), ("", None), (123, None), ("x" * 256, None)],
+)
+async def test_reads_optional_transfer_sub(signing_key, claims, value, expected):
+    # 앱을 다른 팀으로 옮긴 뒤 60일 동안만 오는 클레임이다. 없거나 이상하면 로그인은 그대로 된다.
+    if value is not None:
+        claims["transfer_sub"] = value
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, json=key_document(signing_key)))
+    ) as client:
+        verifier = AppleIdentityVerifier(Settings(_env_file=None), client=client)
+        identity = await verifier.verify(encode(signing_key, claims))
+    assert identity.subject == claims["sub"]
+    assert identity.transfer_sub == expected

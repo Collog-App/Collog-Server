@@ -119,6 +119,12 @@ class User(Base):
     apple_subject: Mapped[str | None] = mapped_column(
         String(255), unique=True, index=True, nullable=True
     )
+    # 앱을 다른 Apple 개발자 팀으로 옮길 때 받는 팀 기준으로 Apple 이 주는 이전용 식별자.
+    # 이전 전에 `scripts.apple_transfer prepare` 가 채우고, 이전 뒤 로그인·exchange 가 이 값으로
+    # 새 팀 sub 를 찾아 apple_subject 를 바꾼다.
+    apple_transfer_sub: Mapped[str | None] = mapped_column(
+        String(255), unique=True, index=True, nullable=True
+    )
     google_subject: Mapped[str | None] = mapped_column(
         String(255), unique=True, index=True, nullable=True
     )

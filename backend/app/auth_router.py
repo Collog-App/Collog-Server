@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import secrets
 from datetime import UTC, datetime, timedelta
 
@@ -45,6 +46,7 @@ from app.services.google_auth import (
 from app.services.sms import SmsDeliveryError, send_otp
 
 router = APIRouter(prefix="/auth", tags=["Auth"])
+logger = logging.getLogger(__name__)
 
 
 def refresh_hash(token: str) -> str:
@@ -150,6 +152,24 @@ async def apple_login(
     if consumed is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "이미 사용한 Apple 로그인 요청입니다")
     user = await session.scalar(select(User).where(User.apple_subject == identity.subject))
+    if user is None and identity.transfer_sub:
+        # 앱을 다른 개발자 팀으로 옮긴 뒤 60일 동안은 토큰에 transfer_sub 가 함께 온다.
+        # 이전 전에 저장해 둔 값과 같은 계정이 있으면 새 팀 sub 로 바꿔 그 사람으로 로그인한다.
+        # 같은 사람이 동시에 로그인해도 같은 행을 같은 값으로 바꿀 뿐이고, 새 sub 를 이미
+        # 다른 계정이 쓰고 있으면 고유 제약에 걸려 그 계정으로 로그인한다.
+        try:
+            async with session.begin_nested():
+                user = await session.scalar(
+                    update(User)
+                    .where(User.apple_transfer_sub == identity.transfer_sub)
+                    .values(apple_subject=identity.subject)
+                    .returning(User)
+                )
+        except IntegrityError:
+            user = await session.scalar(select(User).where(User.apple_subject == identity.subject))
+        else:
+            if user is not None:
+                logger.info("Apple 앱 이전: 기존 계정 %s 를 새 팀 식별자로 옮겼습니다", user.id)
     if user is None:
         try:
             async with session.begin_nested():

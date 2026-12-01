@@ -26,6 +26,8 @@ class AppleServiceError(Exception):
 class AppleIdentity:
     subject: str
     nonce: str
+    # 앱을 다른 개발자 팀으로 옮긴 뒤 60일 동안만 토큰에 함께 오는 이전용 식별자.
+    transfer_sub: str | None = None
 
 
 class AppleIdentityVerifier:
@@ -109,6 +111,10 @@ class AppleIdentityVerifier:
                 raise AppleIdentityError("Invalid Apple subject")
             if not isinstance(nonce, str) or not nonce or len(nonce) > 255:
                 raise AppleIdentityError("Invalid Apple nonce")
-            return AppleIdentity(subject=subject, nonce=nonce)
+            # 이전용 식별자는 기존 계정을 찾는 데만 쓰므로, 형식이 이상하면 없는 것으로 본다.
+            transfer_sub = claims.get("transfer_sub")
+            if not isinstance(transfer_sub, str) or not transfer_sub or len(transfer_sub) > 255:
+                transfer_sub = None
+            return AppleIdentity(subject=subject, nonce=nonce, transfer_sub=transfer_sub)
         except (jwt.PyJWTError, TypeError, ValueError) as exc:
             raise AppleIdentityError("Invalid Apple identity token") from exc
