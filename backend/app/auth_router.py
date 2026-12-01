@@ -155,8 +155,9 @@ async def apple_login(
     if user is None and identity.transfer_sub:
         # 앱을 다른 개발자 팀으로 옮긴 뒤 60일 동안은 토큰에 transfer_sub 가 함께 온다.
         # 이전 전에 저장해 둔 값과 같은 계정이 있으면 새 팀 sub 로 바꿔 그 사람으로 로그인한다.
-        # 같은 사람이 동시에 로그인해도 같은 행을 같은 값으로 바꿀 뿐이고, 새 sub 를 이미
-        # 다른 계정이 쓰고 있으면 고유 제약에 걸려 그 계정으로 로그인한다.
+        # 같은 사람이 동시에 로그인해도 같은 행을 같은 값으로 바꿀 뿐이다. 새 sub 를 이미 다른
+        # 계정이 쓰고 있으면 위 조회에서 그 계정이 잡히고, 조회 뒤에 생겼다면 고유 제약에
+        # 걸리므로 다시 조회해 그 계정으로 로그인한다.
         try:
             async with session.begin_nested():
                 user = await session.scalar(
@@ -187,6 +188,12 @@ async def apple_login(
                 raise HTTPException(
                     status.HTTP_409_CONFLICT, "Apple 로그인을 다시 시도해주세요"
                 ) from None
+        else:
+            if identity.transfer_sub:
+                # 앱 이전으로 온 사람인데 받아 둔 transfer_sub 가 없어 새 계정이 생겼다.
+                logger.warning(
+                    "Apple 앱 이전: 맞는 기존 계정이 없어 새 계정 %s 를 만들었습니다", user.id
+                )
     return await create_session(session, user, settings)
 
 

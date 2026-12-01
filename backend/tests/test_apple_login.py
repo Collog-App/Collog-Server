@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
@@ -10,6 +11,8 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql import Select
 
 from app.models import AppleLoginChallenge, User
 from app.services.apple_auth import AppleIdentityVerifier
@@ -208,18 +211,28 @@ def test_transfer_sub_links_the_account_from_the_previous_team(
 
 @pytest.mark.parametrize("transfer_sub", [None, "unknown-transfer"])
 def test_missing_or_unknown_transfer_sub_keeps_creating_new_accounts(
-    client: TestClient, sign_apple, transfer_sub: str | None
+    client: TestClient, sign_apple, caplog, transfer_sub: str | None
 ) -> None:
     old = client.post("/v1/auth/apple", json=apple_payload(client, sign_apple, "old-sub")).json()
     set_transfer_sub(client, old["user"]["id"], "transfer-1")
-    other = client.post(
-        "/v1/auth/apple", json=apple_payload(client, sign_apple, "new-sub", transfer_sub)
-    )
+    with caplog.at_level(logging.INFO, logger="app.auth_router"):
+        other = client.post(
+            "/v1/auth/apple", json=apple_payload(client, sign_apple, "new-sub", transfer_sub)
+        )
     assert other.status_code == 200, other.text
     assert other.json()["user"]["id"] != old["user"]["id"]
     assert apple_subjects(client) == {
         old["user"]["id"]: "old-sub", other.json()["user"]["id"]: "new-sub"
     }
+    # 앱 이전으로 왔는데 맞는 계정이 없으면 새 계정의 내부 ID 만 경고로 남긴다.
+    warnings = [record.getMessage() for record in caplog.records if record.levelname == "WARNING"]
+    if transfer_sub is None:
+        assert warnings == []
+    else:
+        new_id = other.json()["user"]["id"]
+        assert warnings == [
+            f"Apple 앱 이전: 맞는 기존 계정이 없어 새 계정 {new_id} 를 만들었습니다"
+        ]
 
 
 def test_transfer_sub_does_not_take_over_an_account_that_already_has_the_new_subject(
@@ -281,3 +294,87 @@ def test_account_deletion_reauthenticates_with_the_new_team_subject(
     assert response.status_code == 204, response.text
     assert revoked == ["new-sub"]
     assert apple_subjects(client) == {}
+
+
+def test_new_subject_taken_between_lookup_and_move_logs_into_that_account(
+    client: TestClient, sign_apple, monkeypatch
+) -> None:
+    # 첫 subject 조회 뒤에 다른 요청이 새 sub 로 계정을 만든 경우를 흉내 낸다. 옮기기는 고유 제약에
+    # 걸려 되돌려지고, 다시 조회한 그 계정으로 로그인한다.
+    old = client.post("/v1/auth/apple", json=apple_payload(client, sign_apple, "old-sub")).json()
+    set_transfer_sub(client, old["user"]["id"], "transfer-1")
+    newer = client.post("/v1/auth/apple", json=apple_payload(client, sign_apple, "new-sub")).json()
+    payload = apple_payload(client, sign_apple, "new-sub", "transfer-1")
+    original = AsyncSession.scalar
+    skipped: list[bool] = []
+
+    async def scalar(self, statement, *args, **kwargs):
+        if (
+            not skipped
+            and isinstance(statement, Select)
+            and "apple_subject" in str(statement.whereclause)
+        ):
+            skipped.append(True)
+            return None
+        return await original(self, statement, *args, **kwargs)
+
+    monkeypatch.setattr(AsyncSession, "scalar", scalar)
+    login = client.post("/v1/auth/apple", json=payload)
+    assert login.status_code == 200, login.text
+    assert skipped == [True]
+    assert login.json()["user"]["id"] == newer["user"]["id"]
+    assert apple_subjects(client) == {old["user"]["id"]: "old-sub", newer["user"]["id"]: "new-sub"}
+
+
+@pytest.mark.parametrize("case", ["wrong_nonce", "consumed"])
+def test_transfer_sub_in_a_rejected_login_does_not_move_the_account(
+    client: TestClient, sign_apple, case: str
+) -> None:
+    old = client.post("/v1/auth/apple", json=apple_payload(client, sign_apple, "old-sub")).json()
+    set_transfer_sub(client, old["user"]["id"], "transfer-1")
+    payload = apple_payload(client, sign_apple, "new-sub", "transfer-1")
+    if case == "wrong_nonce":
+        payload["identityToken"] = sign_apple("wrong-nonce", "new-sub", "transfer-1")
+    else:
+
+        async def consume() -> None:
+            async with client.app.state.container.database.sessions() as session:
+                challenge = await session.get(AppleLoginChallenge, payload["challengeId"])
+                challenge.consumed_at = datetime.now(UTC)
+                await session.commit()
+
+        client.portal.call(consume)
+    assert client.post("/v1/auth/apple", json=payload).status_code == 401
+    assert apple_subjects(client) == {old["user"]["id"]: "old-sub"}
+
+
+@pytest.mark.parametrize(
+    ("transfer_sub", "expected"), [("transfer-1", 204), ("other-transfer", 401), (None, 401)]
+)
+def test_account_deletion_before_the_move_accepts_only_the_stored_transfer_sub(
+    client: TestClient, sign_apple, monkeypatch, transfer_sub: str | None, expected: int
+) -> None:
+    # 받는 팀 키로 바꾼 뒤 아직 옮겨지지 않은 계정은 새 팀 sub 로 재인증한다.
+    old = client.post("/v1/auth/apple", json=apple_payload(client, sign_apple, "old-sub")).json()
+    set_transfer_sub(client, old["user"]["id"], "transfer-1")
+    revoked = []
+
+    async def revoke(*args, **kwargs):
+        revoked.append(kwargs["subject"])
+
+    monkeypatch.setattr("app.account_router.apple_client_secret", lambda settings: "secret")
+    monkeypatch.setattr("app.account_router.revoke_apple_authorization", revoke)
+    body = apple_payload(client, sign_apple, "new-sub", transfer_sub)
+    response = client.request(
+        "DELETE",
+        "/v1/account",
+        headers=auth(old["accessToken"]),
+        json={
+            "challengeId": body["challengeId"],
+            "identityToken": body["identityToken"],
+            "authorizationCode": "code",
+        },
+    )
+    assert response.status_code == expected, response.text
+    assert revoked == (["new-sub"] if expected == 204 else [])
+    assert apple_subjects(client) == ({} if expected == 204 else {old["user"]["id"]: "old-sub"})

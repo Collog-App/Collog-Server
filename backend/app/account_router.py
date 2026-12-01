@@ -292,8 +292,18 @@ async def delete_account(
                     503, "Apple 계정 삭제를 준비 중이에요. 잠시 후 다시 시도해주세요"
                 ) from exc
             challenge = await session.get(AppleLoginChallenge, payload.challenge_id)
+            # 앱을 다른 팀으로 옮긴 뒤 아직 옮겨지지 않은 계정은 새 팀 sub 로 인증하므로,
+            # 받아 둔 transfer_sub 가 토큰과 같으면 같은 사람으로 본다. 성공하면 계정이 지워지고
+            # 실패하면 되돌려지므로 apple_subject 는 바꾸지 않는다.
+            same_person = identity.subject == user.apple_subject or (
+                identity.transfer_sub is not None
+                and user.apple_transfer_sub is not None
+                and hmac.compare_digest(
+                    identity.transfer_sub.encode(), user.apple_transfer_sub.encode()
+                )
+            )
             if (
-                identity.subject != user.apple_subject or challenge is None
+                not same_person or challenge is None
                 or challenge.consumed_at is not None
                 or challenge.expires_at.replace(tzinfo=UTC) <= datetime.now(UTC)
                 or not hmac.compare_digest(
