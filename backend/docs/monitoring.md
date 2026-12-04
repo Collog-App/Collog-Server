@@ -1,5 +1,11 @@
 # 운영 장애 알림
 
+두 곳에서 운영 서버를 확인합니다.
+
+- **Cloudflare Worker `collog-monitor`(1분마다, 주력)**: health·LiveKit 공개 주소·`/ops/api/alerts` 를 보고
+  디스코드로 이상·지속(30분)·복구와 매일 09:05 요약을 보냅니다. 코드·배포는 `ops/monitor-worker/README.md`.
+- **GitHub Actions `Production monitor`(15분마다, 예비)**: 아래 내용. Cloudflare 가 아닌 곳에서 보는 확인입니다.
+
 GitHub Actions `Production monitor`(`.github/workflows/monitor.yml`)가 15분마다, 그리고 Actions 화면에서
 수동으로 운영 서버를 확인합니다. 문제가 있으면 작업이 실패로 끝나고, 웹훅 비밀이 있으면 그 주소로 알립니다.
 
@@ -15,6 +21,9 @@ GitHub Actions `Production monitor`(`.github/workflows/monitor.yml`)가 15분마
 | `LIVEKIT_UNREACHABLE` | LiveKit 서버가 API 요청에 5초 안에 답하지 않거나 오류(설정이 틀려 접속 준비를 못 한 경우 포함) | `LIVEKIT_TIMEOUT_SECONDS` |
 | `ANALYSIS_BACKLOG` | 녹음된 통화가 끝나고 30분 넘게 분석 대기(`ENDED`)나 분석 중(`PROCESSING`)에 있음(건수 포함). 원음 업로드 대기 15분과 처리 제한 10분, 재시도를 넘기는 값 | `ANALYSIS_BACKLOG_AFTER` |
 | `ANALYSIS_FAILING` | 분석이 끝난(완료·실패) 통화를 통화 끝난 시각 순으로 볼 때 최근 3건이 모두 실패이고, 그중 가장 최근이 24시간 안 | `FAILURE_STREAK`, `FAILURE_STREAK_WITHIN` |
+| `PUSH_FAILING` | 전화 알림 결과가 기록된 통화를 시작 시각 순으로 볼 때 최근 3건이 모두 `FAILED`(FCM·APNs 보내기 실패)이고, 그중 가장 최근이 24시간 안. 토큰 만료(`TOKEN_INVALID`)·기기 없음(`NO_DEVICE`)은 그 사람 기기 사정이라 세지 않음 | `FAILURE_STREAK`, `FAILURE_STREAK_WITHIN` |
+| `DISK_LOW` | 백엔드 컨테이너에서 본 루트 디스크(도커가 쓰는 서버 디스크) 남은 공간이 15% 미만 | `DISK_FREE_MIN` |
+| `MEMORY_HIGH` | `/proc/meminfo` 의 `MemAvailable / MemTotal`(서버 전체 메모리)이 10% 미만. 읽지 못하면 건너뜀 | `MEMORY_AVAILABLE_MIN` |
 
 응답은 `{"ok": bool, "problems": [{"code": "...", "message": "한국어 한 줄"}]}` 입니다.
 

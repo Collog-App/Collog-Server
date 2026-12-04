@@ -14,7 +14,7 @@ import pytest
 from app import ops
 from app.config import Settings
 from app.database import Base, Database
-from app.models import CallRecord, CallState
+from app.models import CallRecord, CallState, PushResult
 from app.services.livekit import (
     LiveKitError,
     LiveKitGateway,
@@ -26,10 +26,20 @@ from tests.test_ops_dashboard import make_client
 
 BACKEND = Path(__file__).resolve().parents[1]
 NOW = datetime(2026, 11, 24, 3, 0, tzinfo=UTC)
+# 아래 고정 장치가 바꾸기 전의 실제 함수
+REAL_DISK_FREE_RATIO = ops.disk_free_ratio
+REAL_MEMORY_AVAILABLE_RATIO = ops.memory_available_ratio
 
 
 def digest(code: str) -> str:
     return hashlib.sha256(code.encode()).hexdigest()
+
+
+@pytest.fixture(autouse=True)
+def healthy_machine(monkeypatch) -> None:
+    # 시험을 돌리는 컴퓨터의 디스크·메모리 사정이 결과를 바꾸지 않게 넉넉한 값으로 고정한다
+    monkeypatch.setattr(ops, "disk_free_ratio", lambda: 0.5)
+    monkeypatch.setattr(ops, "memory_available_ratio", lambda: 0.5)
 
 
 def test_monitor_code_opens_only_alerts(tmp_path: Path) -> None:
@@ -201,3 +211,77 @@ def test_backlog_threshold_covers_upload_wait_and_processing_limit() -> None:
     waits = timedelta(seconds=settings.upload_url_ttl_seconds + settings.processing_timeout_seconds)
     assert ops.ANALYSIS_BACKLOG_AFTER == timedelta(minutes=30)
     assert ops.ANALYSIS_BACKLOG_AFTER > waits
+
+
+async def add_pushes(database: Database, *pushes: tuple[str | None, timedelta]) -> None:
+    async with database.sessions() as session:
+        for result, started_ago in pushes:
+            session.add(CallRecord(
+                parent_id="parent",
+                child_id="child",
+                state=CallState.ENDED.value,
+                room_name=f"room-{uuid4()}",
+                started_at=NOW - started_ago,
+                incoming_push={"result": result, "devices": []} if result else None,
+            ))
+        await session.commit()
+
+
+@pytest.mark.parametrize(
+    "history,expected",
+    [
+        # (알림 결과, 몇 시간 전에 시작했나) — 위가 최근. None = 알림 기록 없는 통화(건너뜀)
+        ([("F", 1), ("F", 2), ("F", 3)], True),
+        ([("F", 1), (None, 2), ("F", 3), ("F", 4)], True),
+        ([("F", 1), ("F", 2), ("S", 3), ("F", 4)], False),
+        ([("F", 1), ("T", 2), ("F", 3)], False),  # 토큰 만료는 기기 사정
+        ([("F", 1), ("N", 2), ("F", 3)], False),  # 기기 없음도
+        ([("F", 25), ("F", 26), ("F", 27)], False),  # 마지막이 24시간보다 전
+        ([("F", 1), ("F", 2)], False),
+    ],
+)
+async def test_three_failed_call_pushes_in_a_row_are_a_problem(
+    database: Database, history: list[tuple[str | None, int]], expected: bool
+) -> None:
+    results = {
+        "F": PushResult.FAILED.value,
+        "S": PushResult.SENT.value,
+        "T": PushResult.TOKEN_INVALID.value,
+        "N": PushResult.NO_DEVICE.value,
+        None: None,
+    }
+    await add_pushes(
+        database, *((results[r], timedelta(hours=hours)) for r, hours in history)
+    )
+    found = await problems(database)
+    assert [p["code"] for p in found] == (["PUSH_FAILING"] if expected else [])
+
+
+async def test_low_disk_and_memory_are_problems(database: Database, monkeypatch) -> None:
+    monkeypatch.setattr(ops, "disk_free_ratio", lambda: 0.149)
+    monkeypatch.setattr(ops, "memory_available_ratio", lambda: 0.099)
+    found = await problems(database)
+    assert [p["code"] for p in found] == ["DISK_LOW", "MEMORY_HIGH"]
+    assert "15%" in found[0]["message"] and "10%" in found[1]["message"]
+
+    monkeypatch.setattr(ops, "disk_free_ratio", lambda: 0.15)
+    monkeypatch.setattr(ops, "memory_available_ratio", lambda: None)  # 읽지 못하면 넘어감
+    assert await problems(database) == []
+
+
+def test_memory_available_ratio_reads_meminfo(tmp_path: Path) -> None:
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text(
+        "MemTotal:        4000000 kB\nMemFree:          100000 kB\n"
+        "MemAvailable:     300000 kB\nBuffers:            1000 kB\n"
+    )
+    assert REAL_MEMORY_AVAILABLE_RATIO(meminfo) == 0.075
+    meminfo.write_text("MemTotal:        4000000 kB\n")  # 옛 커널처럼 MemAvailable 이 없음
+    assert REAL_MEMORY_AVAILABLE_RATIO(meminfo) is None
+    assert REAL_MEMORY_AVAILABLE_RATIO(tmp_path / "missing") is None
+
+
+def test_disk_free_ratio_reads_the_filesystem(tmp_path: Path) -> None:
+    ratio = REAL_DISK_FREE_RATIO(str(tmp_path))
+    assert ratio is not None and 0 <= ratio <= 1
+    assert REAL_DISK_FREE_RATIO(str(tmp_path / "missing")) is None

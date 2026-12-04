@@ -1,0 +1,14 @@
+{
+  // 콜록 운영 서버 바깥 감시. 콜록 Cloudflare 계정에만 배포한다(account_id 고정 — 다른 계정으로 나가지 않게).
+  // 배포·비밀·KV: README.md
+  "name": "collog-monitor",
+  "account_id": "99aff5a15f4b792ea468eda9460bcb83",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": { "enabled": true },
+  // 1분마다 확인, 매일 00:05 UTC(= 09:05 KST) 하루 요약
+  "triggers": { "crons": ["* * * * *", "5 0 * * *"] },
+  "kv_namespaces": [{ "binding": "STATE", "id": "00000000000000000000000000000000" }]
+}
