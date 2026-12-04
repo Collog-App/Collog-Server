@@ -7,7 +7,8 @@
   "compatibility_date": "2026-11-01",
   "workers_dev": false,
   "preview_urls": false,
-  "observability": { "enabled": true },
+  // 실행 기록(로그)만 켜고 요청 추적은 끈다 — 디스코드 웹훅 주소(비밀)가 추적 기록에 남지 않게
+  "observability": { "enabled": true, "logs": { "enabled": true }, "traces": { "enabled": false } },
   // 1분마다 확인, 매일 00:05 UTC(= 09:05 KST) 하루 요약
   "triggers": { "crons": ["* * * * *", "5 0 * * *"] },
   "kv_namespaces": [{ "binding": "STATE", "id": "00000000000000000000000000000000" }]

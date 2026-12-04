@@ -1,7 +1,8 @@
 // 콜록 운영 서버 바깥 감시 (Cloudflare Workers, 콜록 Cloudflare 계정).
 //
 // 1분마다: API(/v1/health)·통화 서버 공개 주소(rtc)·서버 안 장애 검사(/ops/api/alerts)를 확인한다.
-//   이상이 보이면 같은 실행 안에서 15초 간격으로 2번 더 보고(약 30초), 그래도 그러면 디스코드로 알린다.
+//   지금 상태와 다른 결과(새 이상·복구)가 보이면 같은 실행 안에서 15초 간격으로 2번 더 보고(약 30초),
+//   세 번 다 같아야 바꾼다(경계에서 깜빡이는 신호가 알림을 쏟지 않게). 이상은 디스코드로 알리고,
 //   이어지면 30분마다 한 번, 풀리면 복구를 알린다.
 // 매일 09:05(KST): 지금 이어지는 이상과 지난 24시간 복구된 이상을 보낸다. 아무 일 없어도 보낸다 —
 //   이 요약이 오지 않으면 감시가 멈춘 것이다.
@@ -90,22 +91,35 @@ export async function probeAlerts(code, fetchImpl = fetch) {
   return { problems };
 }
 
-const alertsBad = (alerts) => Boolean(alerts && (alerts.reason || alerts.problems.length));
+// 서버 안 검사 결과가 지금 열린 이상과 다른가(새 코드·사라진 코드·닿음/못 닿음이 바뀜)
+function alertsChange(alerts, open) {
+  if (alerts.reason) return !open.has(ALERTS.id);
+  if (open.has(ALERTS.id)) return true;
+  const seen = new Set(alerts.problems.map((p) => `server:${p.code}`));
+  const was = [...open].filter((id) => id.startsWith('server:'));
+  return seen.size !== was.length || was.some((id) => !seen.has(id));
+}
 
-export async function checkAll(env, fetchImpl, sleep) {
-  const results = Object.fromEntries(
-    await Promise.all(CHECKS.map(async (c) => [c.id, await probe(c, fetchImpl)])),
-  );
+// 지금 상태와 다른 결과만 15초 뒤 다시 본다. 다시 본 결과가 지금 상태와 같으면 거기서 멈추므로,
+// 바뀌는 판단은 세 번 연속 같을 때만 남는다. 한 번에 모두 동시에 봐서 최악에도 약 54초
+// (8초 + 2 × (15초 + 8초))에 끝난다 — 다음 1분 실행과 겹치지 않게.
+export async function checkAll(env, open, fetchImpl, sleep) {
   const code = env.MONITOR_CODE;
-  let alerts = code ? await probeAlerts(code, fetchImpl) : null;
-  for (
-    let attempt = 0;
-    attempt < RETRIES && (Object.values(results).some(Boolean) || alertsBad(alerts));
-    attempt++
-  ) {
+  const once = (checks, withAlerts) => Promise.all([
+    Promise.all(checks.map(async (c) => [c.id, await probe(c, fetchImpl)])),
+    withAlerts ? probeAlerts(code, fetchImpl) : null,
+  ]);
+  const [pairs, first] = await once(CHECKS, Boolean(code));
+  const results = Object.fromEntries(pairs);
+  let alerts = first;
+  for (let attempt = 0; attempt < RETRIES; attempt++) {
+    const recheck = CHECKS.filter((c) => Boolean(results[c.id]) !== open.has(c.id));
+    const recheckAlerts = alerts !== null && alertsChange(alerts, open);
+    if (!recheck.length && !recheckAlerts) break;
     await sleep(RETRY_DELAY_MS);
-    for (const c of CHECKS) if (results[c.id]) results[c.id] = await probe(c, fetchImpl);
-    if (alertsBad(alerts)) alerts = await probeAlerts(code, fetchImpl);
+    const [again, alertsAgain] = await once(recheck, recheckAlerts);
+    for (const [id, reason] of again) results[id] = reason;
+    if (recheckAlerts) alerts = alertsAgain;
   }
   return { results, alerts };
 }
@@ -116,12 +130,13 @@ export function judge(results, alerts, openIds) {
   for (const c of CHECKS) {
     failing[c.id] = results[c.id] ? { label: c.label, detail: reasonText(results[c.id]) } : null;
   }
-  // API 가 죽어 있으면 서버 안 검사도 못 닿는다. 같은 장애를 두 번 알리지 않게 판단을 미룬다.
-  if (!alerts || results['api-health']) return failing;
+  if (!alerts) return failing;
   if (alerts.reason) {
-    failing[ALERTS.id] = { label: ALERTS.label, detail: reasonText(alerts.reason) };
+    // API 가 죽어 있으면 서버 안 검사도 못 닿는다. 같은 장애를 두 번 알리지 않게 판단을 미룬다.
+    if (!results['api-health']) failing[ALERTS.id] = { label: ALERTS.label, detail: reasonText(alerts.reason) };
     return failing;
   }
+  // 닿았으면 health 가 503(정기 작업 멈춤 등)이어도 서버 코드는 판단한다
   failing[ALERTS.id] = null;
   for (const id of openIds) if (id.startsWith('server:')) failing[id] = null;
   for (const p of alerts.problems) {
@@ -178,7 +193,7 @@ export function discordPayload(events) {
   };
 }
 
-export function dailyPayload(state, now) {
+export function dailyPayload(state, now, { alertsOff = false } = {}) {
   const open = Object.values(state?.incidents ?? {});
   const closed = (state?.log ?? []).filter((e) => now - e.closed < 24 * 3600);
   const lines = [open.length ? `지금 이어지는 이상 ${open.length}건` : '지금 이어지는 이상 없음'];
@@ -187,6 +202,7 @@ export function dailyPayload(state, now) {
   for (const e of closed.slice(-10)) {
     lines.push(`- ${e.label} (${kst(e.opened)}부터 약 ${minutes(e.closed - e.opened)}분)`);
   }
+  if (alertsOff) lines.push('서버 안 검사 꺼짐(MONITOR_CODE 비밀 없음) — 공개 주소 둘만 보는 중');
   return {
     username: USERNAME,
     allowed_mentions: { parse: [] },
@@ -225,9 +241,13 @@ export async function deliver(rawUrl, payload, fetchImpl = fetch) {
   if (!body || !/^\d+$/.test(String(body.id))) throw new Error('discord confirmation missing');
 }
 
+// KV 읽기 오류는 그대로 던져 이번 실행을 건너뛴다(빈 상태로 열린 이상·기록을 덮어쓰지 않게)
 async function readState(env) {
+  const raw = await env.STATE.get('state');
+  if (raw === null) return {};
   try {
-    return JSON.parse((await env.STATE.get('state')) ?? '{}') ?? {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
   } catch {
     return {};
   }
@@ -236,25 +256,31 @@ async function readState(env) {
 const realSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export async function run(env, { fetchImpl = fetch, sleep = realSleep, clock = () => Date.now() } = {}) {
-  const { results, alerts } = await checkAll(env, fetchImpl, sleep);
   const previous = await readState(env);
+  const openIds = Object.keys(previous.incidents ?? {});
+  const { results, alerts } = await checkAll(env, new Set(openIds), fetchImpl, sleep);
   const now = Math.floor(clock() / 1000);
-  const failing = judge(results, alerts, Object.keys(previous.incidents ?? {}));
+  const failing = judge(results, alerts, openIds);
   const { state, events } = evaluate(previous, failing, now);
   if (!events.length) return { failing, events };
-  // 먼저 알리고, 디스코드가 실패하면 앞 상태를 그대로 둬서 다음 1분에 다시 알린다
-  await deliver(env.DISCORD_WEBHOOK_URL, discordPayload(events), fetchImpl);
+  // 먼저 알리고, 디스코드가 실패하면 앞 상태를 그대로 둬서 다음 1분에 다시 알린다.
+  // 디스코드는 한 메시지에 embed 10개까지라 나눠 보낸다.
+  for (let i = 0; i < events.length; i += 10) {
+    await deliver(env.DISCORD_WEBHOOK_URL, discordPayload(events.slice(i, i + 10)), fetchImpl);
+  }
   await env.STATE.put('state', JSON.stringify(state));
   return { failing, events };
 }
 
 export async function daily(env, { fetchImpl = fetch, clock = () => Date.now() } = {}) {
   const state = await readState(env);
-  await deliver(env.DISCORD_WEBHOOK_URL, dailyPayload(state, Math.floor(clock() / 1000)), fetchImpl);
+  const payload = dailyPayload(state, Math.floor(clock() / 1000), { alertsOff: !env.MONITOR_CODE });
+  await deliver(env.DISCORD_WEBHOOK_URL, payload, fetchImpl);
 }
 
 export default {
-  async scheduled(controller, env, ctx) {
-    ctx.waitUntil(controller.cron === DAILY_CRON ? daily(env) : run(env));
+  // waitUntil 대신 직접 기다린다(재확인 30초가 뒤처리 시간 제한에 걸리지 않게, 실패는 Cron 기록에 남게)
+  async scheduled(controller, env) {
+    await (controller.cron === DAILY_CRON ? daily(env) : run(env));
   },
 };

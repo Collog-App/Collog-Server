@@ -1378,28 +1378,39 @@ async def find_problems(
             ),
         })
     # 전화 알림: 서버가 보낸 결과가 기록된 최근 통화가 모두 FAILED(기기 문제가 아닌 FCM·APNs
-    # 보내기 실패)면 서버 쪽 설정·자격 증명 문제로 본다. 토큰 만료·기기 없음은 그 사람 기기
-    # 사정이라 세지 않는다.
+    # 보내기 실패)이고 받는 사람이 둘 이상이면 서버 쪽 설정·자격 증명 문제로 본다. 토큰 만료·기기
+    # 없음, 한 사람에게만 거듭 실패하는 것은 그 사람 기기 사정이라 세지 않는다.
     recent_pushes = [
         row
         for row in await session.execute(
-            select(CallRecord.started_at, CallRecord.incoming_push)
+            select(
+                CallRecord.parent_id,
+                CallRecord.child_id,
+                CallRecord.caller_id,
+                CallRecord.started_at,
+                CallRecord.incoming_push,
+            )
             .where(CallRecord.incoming_push.is_not(None))
             .order_by(CallRecord.started_at.desc())
             .limit(FAILURE_STREAK * 4)
         )
         if isinstance(row.incoming_push, dict)
     ][:FAILURE_STREAK]
+    callees = {
+        row.child_id if (row.caller_id or row.child_id) == row.parent_id else row.parent_id
+        for row in recent_pushes
+    }
     if (
         len(recent_pushes) == FAILURE_STREAK
         and all(row.incoming_push.get("result") == PushResult.FAILED.value for row in recent_pushes)
+        and len(callees) >= 2
         and aware(recent_pushes[0].started_at) >= now - FAILURE_STREAK_WITHIN
     ):
         problems.append({
             "code": "PUSH_FAILING",
             "message": (
                 f"최근 통화 {FAILURE_STREAK}건의 전화 알림이 모두 보내기에 실패했습니다"
-                "(받는 쪽이 울리지 않음)"
+                f"(받는 사람 {len(callees)}명, 울리지 않음)"
             ),
         })
 
@@ -1407,15 +1418,22 @@ async def find_problems(
     if disk is not None and disk < DISK_FREE_MIN:
         problems.append({
             "code": "DISK_LOW",
-            "message": f"서버 디스크 남은 공간이 {disk:.0%} 입니다(기준 {DISK_FREE_MIN:.0%})",
+            "message": f"서버 디스크 남은 공간이 {percent(disk)} 입니다(기준 {DISK_FREE_MIN:.0%})",
         })
     memory = memory_available_ratio()
     if memory is not None and memory < MEMORY_AVAILABLE_MIN:
         problems.append({
             "code": "MEMORY_HIGH",
-            "message": f"서버 메모리 여유가 {memory:.0%} 입니다(기준 {MEMORY_AVAILABLE_MIN:.0%})",
+            "message": (
+                f"서버 메모리 여유가 {percent(memory)} 입니다(기준 {MEMORY_AVAILABLE_MIN:.0%})"
+            ),
         })
     return problems
+
+
+def percent(value: float) -> str:
+    """기준보다 작은 값이 반올림으로 기준과 같아 보이지 않게 내림한다(0.149 → 14%)."""
+    return f"{int(value * 100)}%"
 
 
 def disk_free_ratio(path: str = "/") -> float | None:

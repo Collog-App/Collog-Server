@@ -17,6 +17,7 @@ import {
   run,
 } from '../src/index.js';
 import worker from '../src/index.js';
+import { readFileSync } from 'node:fs';
 
 const HOOK = 'https://discord.com/api/webhooks/123/abc_DEF-9';
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
@@ -87,24 +88,67 @@ test('probeAlerts sends the code header and cleans server problems', async () =>
   assert.deepEqual(empty.problems.map((p) => p.code), ['ALERTS_NOT_OK']);
 });
 
-test('a failing check is retried twice and a recovered one is not reported', async () => {
+test('a new failure counts only after three readings in a row', async () => {
   let health = 0;
   const fetchImpl = fakeFetch({
     ...healthy,
     [`${API_BASE}/v1/health`]: () => (++health < 3 ? json({}, 502) : json({ status: 'ok' })),
   });
   const sleeps = [];
-  const { results, alerts } = await checkAll({ MONITOR_CODE: 'c' }, fetchImpl, async (ms) => { sleeps.push(ms); });
+  const { results, alerts } = await checkAll({ MONITOR_CODE: 'c' }, new Set(), fetchImpl, async (ms) => { sleeps.push(ms); });
   assert.equal(health, 3);
   assert.deepEqual(sleeps, [15000, 15000]);
-  assert.equal(results['api-health'], null);
+  assert.equal(results['api-health'], null); // 세 번째가 정상이라 이상으로 남지 않음
   assert.deepEqual(alerts, { problems: [] });
+  assert.equal(fetchImpl.calls.filter((c) => c.url === ALERTS.url).length, 1); // 바뀐 것만 다시 봄
 
   const quiet = fakeFetch(healthy);
   const noRetry = [];
-  await checkAll({}, quiet, async (ms) => { noRetry.push(ms); });
+  await checkAll({}, new Set(), quiet, async (ms) => { noRetry.push(ms); });
   assert.deepEqual(noRetry, []);
   assert.ok(!quiet.calls.some((c) => c.url === ALERTS.url)); // 접속 코드가 없으면 서버 안 검사는 건너뜀
+});
+
+test('an open incident recovers only after three good readings in a row', async () => {
+  const open = new Set(['rtc-public', 'server:DISK_LOW']);
+  const sleep = async () => {};
+  // 정상 한 번 뒤 다시 실패 → 열린 채로(복구 알림 없음)
+  let rtc = 0;
+  const flapping = fakeFetch({
+    ...healthy,
+    'https://rtc.collog.live/': () => (++rtc === 1 ? new Response('OK') : new Response('', { status: 502 })),
+    [ALERTS.url]: () => json({ ok: false, problems: [{ code: 'DISK_LOW', message: '14%' }] }),
+  });
+  const kept = await checkAll({ MONITOR_CODE: 'c' }, open, flapping, sleep);
+  assert.equal(kept.results['rtc-public'], 'HTTP_502');
+  assert.equal(rtc, 2);
+  assert.equal(flapping.calls.filter((c) => c.url === ALERTS.url).length, 1); // 서버 코드는 그대로라 다시 안 봄
+
+  // 세 번 다 정상 → 복구
+  const fixed = fakeFetch(healthy);
+  const back = await checkAll({ MONITOR_CODE: 'c' }, open, fixed, sleep);
+  assert.equal(back.results['rtc-public'], null);
+  assert.deepEqual(back.alerts, { problems: [] });
+  assert.equal(fixed.calls.filter((c) => c.url === 'https://rtc.collog.live/').length, 3);
+  assert.equal(fixed.calls.filter((c) => c.url === ALERTS.url).length, 3);
+});
+
+test('rechecks run together so the worst case ends within a minute', async () => {
+  let clock = 0;
+  const timeout = Object.assign(new Error('t'), { name: 'TimeoutError' });
+  // 모든 요청이 8초 걸려 시간 초과로 끝나는 서버
+  const slow = async (url) => {
+    if (!url.startsWith('https://discord.com/')) {
+      const started = clock;
+      await Promise.resolve();
+      clock = Math.max(clock, started + 8);
+      throw timeout;
+    }
+    return json({ id: '1' });
+  };
+  const sleep = async (ms) => { clock += ms / 1000; };
+  await checkAll({ MONITOR_CODE: 'c' }, new Set(), slow, sleep);
+  assert.ok(clock <= 54, `took ${clock}s`);
 });
 
 test('judge skips server checks while the API is down and recovers server codes', () => {
@@ -121,6 +165,10 @@ test('judge skips server checks while the API is down and recovers server codes'
   const unreachable = judge(fine, { reason: 'HTTP_401' }, ['server:DISK_LOW']);
   assert.equal(unreachable[ALERTS.id].detail, '응답 401');
   assert.ok(!('server:DISK_LOW' in unreachable)); // 못 닿으면 서버 코드는 판단하지 않음
+
+  // health 가 503(정기 작업 멈춤)이어도 서버 안 검사가 닿았으면 서버 코드는 판단한다
+  const maintenance = judge({ 'api-health': 'HTTP_503', 'rtc-public': null }, { problems: [{ code: 'DISK_LOW', message: '14%' }] }, []);
+  assert.equal(maintenance['server:DISK_LOW'].label, '서버 디스크 부족');
 });
 
 test('evaluate opens, reminds every 30 minutes and recovers with a log entry', () => {
@@ -167,12 +215,43 @@ test('run alerts once, keeps quiet while nothing changes and writes KV only on e
 
 test('a failed Discord delivery keeps the old state so the next minute retries', async () => {
   const env = { STATE: fakeKv(), DISCORD_WEBHOOK_URL: HOOK };
-  const fetchImpl = async (url) => {
-    if (url.startsWith('https://discord.com/')) return new Response('', { status: 500 });
+  let discordUp = false;
+  const sent = [];
+  const fetchImpl = async (url, init) => {
+    if (url.startsWith('https://discord.com/')) {
+      if (!discordUp) return new Response('', { status: 500 });
+      sent.push(JSON.parse(init.body));
+      return json({ id: '1' });
+    }
     return url.includes('rtc') ? new Response('', { status: 502 }) : json({ status: 'ok' });
   };
   await assert.rejects(run(env, { fetchImpl, sleep: async () => {}, clock: () => 60_000 }));
   assert.equal(env.STATE.store.size, 0);
+  discordUp = true;
+  const next = await run(env, { fetchImpl, sleep: async () => {}, clock: () => 120_000 });
+  assert.deepEqual(next.events.map((e) => `${e.kind}:${e.id}`), ['incident:rtc-public']);
+  assert.equal(sent.length, 1);
+  assert.ok(env.STATE.store.has('state'));
+});
+
+test('a KV read error skips the run instead of overwriting the state', async () => {
+  const fetchImpl = fakeFetch(healthy);
+  const env = {
+    STATE: { get: async () => { throw new Error('kv down'); }, put: async () => { throw new Error('no write expected'); } },
+    DISCORD_WEBHOOK_URL: HOOK,
+  };
+  await assert.rejects(run(env, { fetchImpl, sleep: async () => {} }), /kv down/);
+  assert.equal(fetchImpl.calls.length, 0);
+});
+
+test('more than ten events go out in several messages', async () => {
+  const problems = Array.from({ length: 11 }, (_, i) => ({ code: `CODE_${'X'.repeat(i + 1)}`, message: 'm' }));
+  const fetchImpl = fakeFetch({ ...healthy, [ALERTS.url]: () => json({ ok: false, problems }) });
+  const env = { STATE: fakeKv(), MONITOR_CODE: 'c', DISCORD_WEBHOOK_URL: HOOK };
+  const { events } = await run(env, { fetchImpl, sleep: async () => {}, clock: () => 60_000 });
+  assert.equal(events.length, 11);
+  const sent = fetchImpl.calls.filter((c) => c.url.startsWith('https://discord.com/'));
+  assert.deepEqual(sent.map((c) => JSON.parse(c.init.body).embeds.length), [10, 1]);
 });
 
 test('only Discord webhook addresses are accepted', async () => {
@@ -194,11 +273,20 @@ test('daily summary lists open incidents and the last 24 hours', () => {
   assert.match(text, /지난 24시간에 생겼다 풀린 이상 1건\n- 통화 서버 \(\d\d-\d\d \d\d:\d\d부터 약 5분\)/);
   const calm = dailyPayload({}, now).embeds[0].description;
   assert.equal(calm, '지금 이어지는 이상 없음\n지난 24시간에 생겼다 풀린 이상 없음');
+  assert.match(dailyPayload({}, now, { alertsOff: true }).embeds[0].description, /서버 안 검사 꺼짐/);
 });
 
 test('discord payload caps embeds at ten', () => {
   const events = Array.from({ length: 12 }, (_, i) => ({ kind: 'incident', id: `x${i}`, label: 'X', detail: 'd', at: 0 }));
   assert.equal(discordPayload(events).embeds.length, 10);
+});
+
+test('wrangler config schedules the every-minute check and the daily summary', () => {
+  const config = JSON.parse(
+    readFileSync(new URL('../wrangler.jsonc', import.meta.url), 'utf8').replace(/^\s*\/\/.*$/gm, ''),
+  );
+  assert.deepEqual(config.triggers.crons, ['* * * * *', DAILY_CRON]);
+  assert.equal(config.account_id, '99aff5a15f4b792ea468eda9460bcb83'); // 콜록 계정에만 배포
 });
 
 test('the daily cron sends the summary, every other cron runs the checks', async (t) => {
@@ -208,7 +296,7 @@ test('the daily cron sends the summary, every other cron runs the checks', async
   const scheduled = async (cron) => {
     const waited = [];
     await worker.scheduled({ cron }, env, { waitUntil: (p) => waited.push(p) });
-    await Promise.all(waited);
+    assert.deepEqual(waited, []); // 뒤처리로 넘기지 않고 끝까지 기다린다
   };
 
   await scheduled(DAILY_CRON);
