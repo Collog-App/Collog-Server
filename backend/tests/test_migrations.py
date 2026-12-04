@@ -271,6 +271,38 @@ def test_symptom_notes_migration_keeps_users_and_refuses_downgrade(tmp_path: Pat
     assert "Restore a verified backup" in refused.stderr
 
 
+def test_apple_transfer_sub_migration_keeps_apple_users_and_refuses_downgrade(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "transfer.db"
+    assert migrate(database, "upgrade", "0025_symptom_notes").returncode == 0
+    engine = sa.create_engine(f"sqlite:///{database}")
+    with engine.begin() as connection:
+        connection.execute(
+            sa.text(
+                "INSERT INTO users (id, role, name, apple_subject, marketing_opt_in, created_at)"
+                " VALUES ('u1', 'CHILD', 'Test', 'apple-1', 0, :now)"
+            ),
+            dict(now=datetime.now(UTC)),
+        )
+    result = migrate(database, "upgrade", "head")
+    assert result.returncode == 0, result.stderr
+    with engine.begin() as connection:
+        saved = connection.execute(
+            sa.text("SELECT apple_subject, apple_transfer_sub FROM users WHERE id='u1'")
+        ).one()
+        assert tuple(saved) == ("apple-1", None)
+        indexes = {
+            index["name"]: (index["column_names"], bool(index["unique"]))
+            for index in sa.inspect(connection).get_indexes("users")
+        }
+        assert indexes["ix_users_apple_transfer_sub"] == (["apple_transfer_sub"], True)
+    engine.dispose()
+    refused = migrate(database, "downgrade", "0025_symptom_notes")
+    assert refused.returncode != 0
+    assert "Restore a verified backup" in refused.stderr
+
+
 def test_destructive_downgrade_is_refused(tmp_path: Path) -> None:
     database = tmp_path / "rollback.db"
     assert migrate(database, "upgrade", "head").returncode == 0
