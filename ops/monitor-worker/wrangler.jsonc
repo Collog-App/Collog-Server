@@ -18,5 +18,5 @@
   },
   // 1분마다 확인, 매일 00:05 UTC(= 09:05 KST) 하루 요약
   "triggers": { "crons": ["* * * * *", "5 0 * * *"] },
-  "kv_namespaces": [{ "binding": "STATE", "id": "00000000000000000000000000000000" }]
+  "kv_namespaces": [{ "binding": "STATE", "id": "1212ca5f9146411fbb098f155a3d9372" }]
 }
