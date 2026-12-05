@@ -4,7 +4,8 @@
 
 - **Cloudflare Worker `collog-monitor`(1분마다, 주력)**: health·LiveKit 공개 주소·`/ops/api/alerts` 를 보고
   디스코드로 이상·지속(30분)·복구와 매일 09:05 요약을 보냅니다. 상태가 바뀌려면 30초 안에 세 번 연속 같아야
-  합니다. 코드·배포는 `ops/monitor-worker/README.md`.
+  합니다. 지금 상태는 https://monitor.collog.live (운영 지표와 같은 접속 코드)에서도 봅니다. 코드·배포는
+  `ops/monitor-worker/README.md`.
 - **GitHub Actions `Production monitor`(15분마다, 예비)**: 아래 내용. Cloudflare 가 아닌 곳에서 보는 확인입니다.
 
 GitHub Actions `Production monitor`(`.github/workflows/monitor.yml`)가 15분마다, 그리고 Actions 화면에서

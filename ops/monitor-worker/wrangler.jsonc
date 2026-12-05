@@ -7,8 +7,15 @@
   "compatibility_date": "2026-11-01",
   "workers_dev": false,
   "preview_urls": false,
-  // 실행 기록(로그)만 켜고 요청 추적은 끈다 — 디스코드 웹훅 주소(비밀)가 추적 기록에 남지 않게
-  "observability": { "enabled": true, "logs": { "enabled": true }, "traces": { "enabled": false } },
+  // 상태 페이지 주소. Cloudflare 가 DNS 레코드·인증서를 만든다.
+  "routes": [{ "pattern": "monitor.collog.live", "custom_domain": true }],
+  // 코드에서 남기는 오류 한 줄만 켠다. 요청 기록(invocation logs)은 끈다 — 상태 페이지 접속 코드(Authorization
+  // 헤더)가 남는지 문서에 없어서. 요청 추적도 끈다 — 디스코드 웹훅 주소(비밀)가 추적 기록에 남지 않게
+  "observability": { "enabled": true, "logs": { "enabled": true, "invocation_logs": false }, "traces": { "enabled": false } },
+  // 상태 페이지 접속 코드의 SHA-256(공개 값). backend/docker-compose.yml OPS_ACCESS_CODES 의 yongjin·team 과 같게 둔다
+  "vars": {
+    "PAGE_CODE_HASHES": "yongjin:ba6834da74237370de93315f882c1da8d1bbbdd0f4644bf4f9cd6de51785a247,team:a02dc5538c780af23e1bf224d27f3c1f9836bd41e5942188445994e62ce3bf44"
+  },
   // 1분마다 확인, 매일 00:05 UTC(= 09:05 KST) 하루 요약
   "triggers": { "crons": ["* * * * *", "5 0 * * *"] },
   "kv_namespaces": [{ "binding": "STATE", "id": "00000000000000000000000000000000" }]

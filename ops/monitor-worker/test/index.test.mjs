@@ -12,11 +12,16 @@ import {
   discordPayload,
   evaluate,
   judge,
+  page,
+  pageAccess,
   probe,
   probeAlerts,
   run,
-} from '../src/index.js';
+  statusPage,
+} from '../src/monitor.js';
 import worker from '../src/index.js';
+import * as entry from '../src/index.js';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
 const HOOK = 'https://discord.com/api/webhooks/123/abc_DEF-9';
@@ -281,12 +286,137 @@ test('discord payload caps embeds at ten', () => {
   assert.equal(discordPayload(events).embeds.length, 10);
 });
 
+const readConfig = () => JSON.parse(
+  readFileSync(new URL('../wrangler.jsonc', import.meta.url), 'utf8').replace(/^\s*\/\/.*$/gm, ''),
+);
+
+test('the entry module exports only the default handler so the Workers runtime starts', () => {
+  // 입구 파일에 문자열 상수 같은 이름 있는 내보내기가 있으면 workerd 가 시작을 거부한다
+  assert.deepEqual(Object.keys(entry), ['default']);
+  assert.equal(typeof worker.scheduled, 'function');
+  assert.equal(typeof worker.fetch, 'function');
+});
+
 test('wrangler config schedules the every-minute check and the daily summary', () => {
-  const config = JSON.parse(
-    readFileSync(new URL('../wrangler.jsonc', import.meta.url), 'utf8').replace(/^\s*\/\/.*$/gm, ''),
-  );
+  const config = readConfig();
   assert.deepEqual(config.triggers.crons, ['* * * * *', DAILY_CRON]);
   assert.equal(config.account_id, '99aff5a15f4b792ea468eda9460bcb83'); // 콜록 계정에만 배포
+});
+
+test('wrangler config serves the page on monitor.collog.live with the people codes of the server', () => {
+  const config = readConfig();
+  assert.deepEqual(config.routes, [{ pattern: 'monitor.collog.live', custom_domain: true }]);
+  assert.equal(config.observability.logs.invocation_logs, false); // 접속 코드가 든 헤더가 기록에 남지 않게
+  const compose = readFileSync(new URL('../../../backend/docker-compose.yml', import.meta.url), 'utf8');
+  const serverCodes = compose.match(/OPS_ACCESS_CODES-([^}]+)\}/)[1].split(',');
+  // 사람 몫(yongjin·team)만 같게 두고, 감시용 monitor 코드로는 화면이 열리지 않게
+  assert.deepEqual(
+    config.vars.PAGE_CODE_HASHES.split(','),
+    serverCodes.filter((item) => !item.startsWith('monitor:')),
+  );
+});
+
+const sha = (text) => createHash('sha256').update(text).digest('hex');
+const PAGE_ENV = { PAGE_CODE_HASHES: `tester:${sha('open-sesame')},other:${sha('second')}` };
+const basic = (user, pass) => ({ Authorization: `Basic ${btoa(`${user}:${pass}`)}` });
+const pageRequest = (headers = {}, path = '/', method = 'GET') => new Request(`https://monitor.collog.live${path}`, { method, headers });
+
+test('page access takes the code from the password field only', async () => {
+  assert.equal(await pageAccess(pageRequest(basic('collog', 'open-sesame')), PAGE_ENV), 'tester');
+  assert.equal(await pageAccess(pageRequest(basic('x', 'second')), PAGE_ENV), 'other');
+  assert.equal(await pageAccess(pageRequest(basic('open-sesame', 'wrong')), PAGE_ENV), null);
+  assert.equal(await pageAccess(pageRequest(basic('x', '')), PAGE_ENV), null);
+  assert.equal(await pageAccess(pageRequest(), PAGE_ENV), null);
+  assert.equal(await pageAccess(pageRequest({ Authorization: 'Basic %%%' }), PAGE_ENV), null);
+  assert.equal(await pageAccess(pageRequest({ Authorization: `Bearer ${btoa('x:open-sesame')}` }), PAGE_ENV), null);
+  assert.equal(await pageAccess(pageRequest({ Authorization: `Basic ${btoa('open-sesame')}` }), PAGE_ENV), null);
+  assert.equal(await pageAccess(pageRequest(basic('x', 'open-sesame')), {}), null); // 해시가 없으면 아무도 못 들어감
+});
+
+test('the page asks for the code, hides other paths and never writes KV', async () => {
+  const kv = fakeKv({
+    incidents: { 'rtc-public': { opened: 100_000, last: 100_000, label: '통화 서버(LiveKit) 공개 주소' } },
+    log: [{ id: 'server:DISK_LOW', label: '서버 디스크 부족', opened: 90_000, closed: 93_600 }],
+  });
+  kv.put = async () => { throw new Error('page must not write'); };
+  const env = { ...PAGE_ENV, STATE: kv, MONITOR_CODE: 'c' };
+  const fetchImpl = fakeFetch({
+    ...healthy,
+    'https://rtc.collog.live/': () => new Response('', { status: 502 }),
+    [ALERTS.url]: () => json({ ok: false, problems: [{ code: 'DISK_LOW', message: '<img src=x onerror=alert(1)> 9%' }] }),
+  });
+  const opts = { fetchImpl, clock: () => 103_600_000 };
+
+  const denied = await page(pageRequest(), env, opts);
+  assert.equal(denied.status, 401);
+  assert.match(denied.headers.get('WWW-Authenticate'), /^Basic realm="Collog Monitor"/);
+  assert.equal(fetchImpl.calls.length, 0); // 코드 없이는 서버를 건드리지 않음
+  assert.equal((await page(pageRequest(basic('x', 'wrong')), env, opts)).status, 401);
+  assert.equal((await page(pageRequest(basic('x', 'open-sesame'), '/favicon.ico'), env, opts)).status, 404);
+  assert.equal((await page(pageRequest(basic('x', 'open-sesame'), '/', 'POST'), env, opts)).status, 405);
+
+  const shown = await page(pageRequest(basic('x', 'open-sesame')), env, opts);
+  assert.equal(shown.status, 200);
+  assert.equal(shown.headers.get('Cache-Control'), 'no-store');
+  assert.match(shown.headers.get('Content-Security-Policy'), /default-src 'none'/);
+  const html = await shown.text();
+  assert.match(html, /이상 1건/);
+  assert.match(html, /통화 서버\(LiveKit\) 공개 주소<span class="detail">응답 502/);
+  assert.match(html, /서버 디스크 부족<span class="detail">&lt;img src=x onerror=alert\(1\)&gt; 9%/);
+  assert.ok(!html.includes('서버 안 장애 검사')); // 닿았고 문제가 있으면 「정상」 줄 대신 문제 줄만
+  assert.ok(!html.includes('<img'));
+  assert.match(html, /지난 7일 복구[\s\S]*서버 디스크 부족<span class="detail">\d\d-\d\d \d\d:\d\d부터 약 60분/);
+  assert.ok(!fetchImpl.calls.some((c) => c.url.startsWith('https://discord.com/'))); // 화면은 알리지 않음
+  assert.equal(fetchImpl.calls.filter((c) => c.url === ALERTS.url).length, 1); // 재확인 없이 한 번
+});
+
+test('the page sends http to https before asking for the code', async () => {
+  const fetchImpl = fakeFetch(healthy);
+  const response = await page(new Request('http://monitor.collog.live/?a=1'), PAGE_ENV, { fetchImpl });
+  assert.equal(response.status, 308);
+  assert.equal(response.headers.get('Location'), 'https://monitor.collog.live/?a=1');
+  assert.equal(response.headers.get('WWW-Authenticate'), null);
+  assert.equal(fetchImpl.calls.length, 0);
+  const shown = await page(pageRequest(basic('x', 'open-sesame')), { ...PAGE_ENV, STATE: fakeKv() }, { fetchImpl });
+  assert.match(shown.headers.get('Strict-Transport-Security'), /max-age=31536000/);
+});
+
+test('the page still shows when KV fails, the state is broken or the monitor code is missing', async () => {
+  const request = () => pageRequest(basic('x', 'open-sesame'));
+  const kvDown = { get: async () => { throw new Error('kv down'); }, put: async () => { throw new Error('no'); } };
+  const failed = await (await page(request(), { ...PAGE_ENV, STATE: kvDown, MONITOR_CODE: 'c' }, { fetchImpl: fakeFetch(healthy) })).text();
+  assert.match(failed, /class="banner warn"><p class="big">기록 못 읽음/);
+
+  const broken = await (await page(request(), { ...PAGE_ENV, STATE: fakeKv({ log: 'x' }), MONITOR_CODE: 'c' }, { fetchImpl: fakeFetch(healthy) })).text();
+  assert.match(broken, /기록 못 읽음/);
+
+  const noCode = fakeFetch(healthy);
+  const off = await (await page(request(), { ...PAGE_ENV, STATE: fakeKv() }, { fetchImpl: noCode })).text();
+  assert.match(off, /꺼짐 \(MONITOR_CODE 비밀 없음\)/);
+  assert.ok(!noCode.calls.some((c) => c.url === ALERTS.url));
+});
+
+test('the status banner separates confirmed incidents, a single bad reading and all clear', () => {
+  const fine = { 'api-health': null, 'rtc-public': null, [ALERTS.id]: null };
+  assert.match(statusPage({}, fine, 0), /class="banner ok"><p class="big">모두 정상/);
+  const oneBad = { ...fine, 'rtc-public': { label: 'rtc', detail: '응답 502' } };
+  assert.match(statusPage({}, oneBad, 0), /class="banner warn"><p class="big">확인 중 1건/);
+  const incident = { incidents: { x: { opened: 0, last: 0, label: 'X' } } };
+  assert.match(statusPage(incident, fine, 3 * 3600), /class="banner bad"><p class="big">이상 1건[\s\S]*X<span class="detail">[^<]*약 3시간째/);
+  // API 가 죽어 서버 안 검사를 판단하지 않았을 때, 코드가 없을 때, KV 를 못 읽었을 때
+  const apiDown = { 'api-health': { label: 'API', detail: '응답 502' }, 'rtc-public': null };
+  assert.match(statusPage({}, apiDown, 0), /확인 못 함<\/td><td>[^<]*<span class="detail">API 서버 이상으로 이번에는 확인 못 함/);
+  assert.match(statusPage({}, { 'api-health': null, 'rtc-public': null }, 0, { alertsOff: true }), /꺼짐 \(MONITOR_CODE 비밀 없음\)/);
+  assert.match(statusPage(null, fine, 0), /class="banner warn"><p class="big">기록 못 읽음[\s\S]*감시 기록\(KV\)을 읽지 못했습니다/);
+  assert.match(statusPage(null, oneBad, 0), /이상 1건. 감시 기록\(KV\)을 읽지 못해 감시도 알리지 못하는 중/);
+});
+
+test('a failed scheduled run leaves one short error line and still fails', async (t) => {
+  t.mock.method(globalThis, 'fetch', fakeFetch(healthy));
+  const errors = t.mock.method(console, 'error', () => {});
+  const env = { STATE: fakeKv(), DISCORD_WEBHOOK_URL: 'https://evil.example/x' };
+  await assert.rejects(worker.scheduled({ cron: DAILY_CRON }, env), /invalid webhook/);
+  assert.deepEqual(errors.mock.calls.map((c) => c.arguments[0]), ['monitor 5 0 * * * failed: invalid webhook']);
 });
 
 test('the daily cron sends the summary, every other cron runs the checks', async (t) => {
