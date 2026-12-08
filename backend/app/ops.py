@@ -13,6 +13,7 @@ import asyncio
 import hashlib
 import hmac
 import logging
+import shutil
 from collections import Counter, defaultdict
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
@@ -101,6 +102,11 @@ LIVEKIT_TIMEOUT_SECONDS = 5
 ANALYSIS_BACKLOG_AFTER = timedelta(minutes=30)
 FAILURE_STREAK = 3
 FAILURE_STREAK_WITHIN = timedelta(hours=24)
+# 컨테이너 안에서 본 루트 디스크(도커가 쓰는 서버 디스크)와 서버 메모리.
+# 남은 비율이 이보다 작으면 알린다.
+DISK_FREE_MIN = 0.15
+MEMORY_AVAILABLE_MIN = 0.10
+MEMINFO = Path("/proc/meminfo")
 
 router = APIRouter(include_in_schema=False)
 
@@ -1371,7 +1377,89 @@ async def find_problems(
                 f"가장 최근에 분석이 끝난 통화 {FAILURE_STREAK}건이 모두 분석에 실패했습니다"
             ),
         })
+    # 전화 알림: 서버가 보낸 결과가 기록된 최근 통화가 모두 FAILED(기기 문제가 아닌 FCM·APNs
+    # 보내기 실패)이고 받는 사람이 둘 이상이면 서버 쪽 설정·자격 증명 문제로 본다. 토큰 만료·기기
+    # 없음, 한 사람에게만 거듭 실패하는 것은 그 사람 기기 사정이라 세지 않는다.
+    recent_pushes = [
+        row
+        for row in await session.execute(
+            select(
+                CallRecord.parent_id,
+                CallRecord.child_id,
+                CallRecord.caller_id,
+                CallRecord.started_at,
+                CallRecord.incoming_push,
+            )
+            .where(CallRecord.incoming_push.is_not(None))
+            .order_by(CallRecord.started_at.desc())
+            .limit(FAILURE_STREAK * 4)
+        )
+        if isinstance(row.incoming_push, dict)
+    ][:FAILURE_STREAK]
+    callees = {
+        row.child_id if (row.caller_id or row.child_id) == row.parent_id else row.parent_id
+        for row in recent_pushes
+    }
+    if (
+        len(recent_pushes) == FAILURE_STREAK
+        and all(row.incoming_push.get("result") == PushResult.FAILED.value for row in recent_pushes)
+        and len(callees) >= 2
+        and aware(recent_pushes[0].started_at) >= now - FAILURE_STREAK_WITHIN
+    ):
+        problems.append({
+            "code": "PUSH_FAILING",
+            "message": (
+                f"최근 통화 {FAILURE_STREAK}건의 전화 알림이 모두 보내기에 실패했습니다"
+                f"(받는 사람 {len(callees)}명, 울리지 않음)"
+            ),
+        })
+
+    disk = disk_free_ratio()
+    if disk is not None and disk < DISK_FREE_MIN:
+        problems.append({
+            "code": "DISK_LOW",
+            "message": f"서버 디스크 남은 공간이 {percent(disk)} 입니다(기준 {DISK_FREE_MIN:.0%})",
+        })
+    memory = memory_available_ratio()
+    if memory is not None and memory < MEMORY_AVAILABLE_MIN:
+        problems.append({
+            "code": "MEMORY_HIGH",
+            "message": (
+                f"서버 메모리 여유가 {percent(memory)} 입니다(기준 {MEMORY_AVAILABLE_MIN:.0%})"
+            ),
+        })
     return problems
+
+
+def percent(value: float) -> str:
+    """기준보다 작은 값이 반올림으로 기준과 같아 보이지 않게 내림한다(0.149 → 14%)."""
+    return f"{int(value * 100)}%"
+
+
+def disk_free_ratio(path: str = "/") -> float | None:
+    try:
+        usage_ = shutil.disk_usage(path)
+    except OSError:
+        return None
+    return usage_.free / usage_.total if usage_.total else None
+
+
+def memory_available_ratio(meminfo: Path | None = None) -> float | None:
+    """리눅스 /proc/meminfo 의 MemAvailable / MemTotal. 읽을 수 없으면(맥 개발 환경 등) None."""
+    try:
+        text = (meminfo or MEMINFO).read_text()
+    except OSError:
+        return None
+    values: dict[str, int] = {}
+    for line in text.splitlines():
+        name, _, rest = line.partition(":")
+        fields = rest.split()
+        if fields and fields[0].isdigit():
+            values[name] = int(fields[0])
+    total, available = values.get("MemTotal"), values.get("MemAvailable")
+    if not total or available is None:
+        return None
+    return available / total
 
 
 @router.get("/ops/api/alerts")
